@@ -1,0 +1,30 @@
+{
+  "providers": [
+    {"kind": "openai", "name": "OpenAI", "base_url": "https://api.openai.com/v1", "auth_method": "bearer", "api_format": "openai", "docs": "https://platform.openai.com/docs/api-reference"},
+    {"kind": "anthropic", "name": "Anthropic", "base_url": "https://api.anthropic.com/v1", "auth_method": "x-api-key", "api_format": "anthropic", "docs": "https://docs.anthropic.com/"},
+    {"kind": "gemini", "name": "Google Gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta", "auth_method": "query-key", "api_format": "gemini", "docs": "https://ai.google.dev/api"},
+    {"kind": "openrouter", "name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "auth_method": "bearer", "api_format": "openai", "docs": "https://openrouter.ai/docs"},
+    {"kind": "groq", "name": "Groq", "base_url": "https://api.groq.com/openai/v1", "auth_method": "bearer", "api_format": "openai", "docs": "https://console.groq.com/docs"},
+    {"kind": "together", "name": "Together AI", "base_url": "https://api.together.xyz/v1", "auth_method": "bearer", "api_format": "openai", "docs": "https://docs.together.ai/"},
+    {"kind": "fireworks", "name": "Fireworks AI", "base_url": "https://api.fireworks.ai/inference/v1", "auth_method": "bearer", "api_format": "openai", "docs": "https://docs.fireworks.ai/"},
+    {"kind": "deepseek", "name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "auth_method": "bearer", "api_format": "openai", "docs": "https://api-docs.deepseek.com/"},
+    {"kind": "mistral", "name": "Mistral", "base_url": "https://api.mistral.ai/v1", "auth_method": "bearer", "api_format": "openai", "docs": "https://docs.mistral.ai/"},
+    {"kind": "ollama", "name": "Ollama (local)", "base_url": "http://localhost:11434/v1", "auth_method": "none", "api_format": "openai", "is_local": true, "docs": "https://ollama.com/"},
+    {"kind": "openai_compatible", "name": "Custom OpenAI-compatible", "base_url": "", "auth_method": "bearer", "api_format": "openai", "docs": ""}
+  ],
+  "models": [
+    {"kind": "openai", "id": "gpt-4o", "label": "GPT-4o", "context": 128000},
+    {"kind": "openai", "id": "gpt-4o-mini", "label": "GPT-4o mini", "context": 128000},
+    {"kind": "anthropic", "id": "claude-3-5-sonnet-20241022", "label": "Claude 3.5 Sonnet", "context": 200000},
+    {"kind": "anthropic", "id": "claude-3-5-haiku-20241022", "label": "Claude 3.5 Haiku", "context": 200000},
+    {"kind": "gemini", "id": "gemini-1.5-pro", "label": "Gemini 1.5 Pro", "context": 2000000},
+    {"kind": "gemini", "id": "gemini-2.0-flash", "label": "Gemini 2.0 Flash", "context": 1000000},
+    {"kind": "openrouter", "id": "openai/gpt-4o", "label": "GPT-4o via OpenRouter", "context": 128000},
+    {"kind": "groq", "id": "llama-3.3-70b-versatile", "label": "Llama 3.3 70B (Groq)", "context": 128000},
+    {"kind": "together", "id": "meta-llama/Llama-3-70b-chat-hf", "label": "Llama 3 70B (Together)", "context": 8000},
+    {"kind": "fireworks", "id": "accounts/fireworks/models/llama-v3p1-70b-instruct", "label": "Llama 3.1 70B (Fireworks)", "context": 128000},
+    {"kind": "deepseek", "id": "deepseek-chat", "label": "DeepSeek Chat", "context": 64000},
+    {"kind": "mistral", "id": "mistral-large-latest", "label": "Mistral Large", "context": 128000},
+    {"kind": "ollama", "id": "llama3.2", "label": "Llama 3.2 (local)", "context": 128000}
+  ]
+}

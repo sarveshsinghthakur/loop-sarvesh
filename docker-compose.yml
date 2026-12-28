@@ -1,0 +1,35 @@
+# LOOP — local API + GUI in one container
+#
+#   docker compose up --build
+#   open http://127.0.0.1:8765
+#
+# Notes
+# - The container listens on 0.0.0.0 inside Docker, published ONLY to
+#   127.0.0.1 on the host so nothing is exposed to your network. The API still
+#   requires the per-install token (see data_dir/.api_token).
+# - Scans are limited to what is mounted into /workspace. Mount the folders you
+#   want to scan, read-only if possible, and authorize them in Settings or with
+#   `loop files allow <path>`.
+# - The vault keyring is not available headless; the vault falls back to an
+#   ACL/0600-restricted key file inside the /data volume. Back that volume up
+#   securely — it contains the encrypted secrets.
+services:
+  loop:
+    build: .
+    image: loop:local
+    container_name: loop
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      LOOP_DATA_DIR: /data
+      LOOP_HOST: 0.0.0.0
+      LOOP_PORT: "8765"
+      # LOOP_DATABASE_URL: postgresql+psycopg://loop:loop@db:5432/loop
+    volumes:
+      - loop-data:/data
+      # Mount folders you want to scan; authorize the same path inside LOOP.
+      - ./workspace:/workspace:ro
+    restart: unless-stopped
+
+volumes:
+  loop-data:

@@ -1,0 +1,40 @@
+# ---------------------------------------------------------------------------
+# LOOP — example runtime configuration reference (non-secret)
+# Runtime overrides are stored in the `settings` table (see Settings in the GUI
+# or `loop status`). This file documents the shape and the provider/connector
+# fields you would enter through the GUI or CLI.
+# ---------------------------------------------------------------------------
+{
+  "data_dir": "C:\\Users\\You\\AppData\\Local\\LOOP",
+  "host": "127.0.0.1",
+  "port": 8765,
+  "max_file_size_mb": 200,
+  "allowed_dirs": [
+    "C:\\Users\\You\\Downloads",
+    "C:\\Users\\You\\Projects"
+  ],
+  "local_only": false,
+  "cloud_content_consent": false,
+  "autonomous_mode": false,
+  "scheduler_enabled": false,
+  "providers": [
+    {
+      "name": "Ollama (local)",
+      "kind": "ollama",
+      "base_url": "http://localhost:11434/v1",
+      "auth_method": "none",
+      "api_format": "openai",
+      "default_model": "llama3.2",
+      "is_local": true,
+      "enabled": true
+    }
+  ],
+  "connectors": [
+    {
+      "connector_id": "google-drive",
+      "name": "Google Drive",
+      "auth_type": "oauth2",
+      "note": "client_id and client_secret are entered in the GUI/CLI and stored in the encrypted vault, never in this file"
+    }
+  ]
+}

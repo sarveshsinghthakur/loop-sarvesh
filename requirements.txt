@@ -1,0 +1,49 @@
+# LOOP — runtime dependencies (Python 3.12+)
+# Install:  pip install -r requirements.txt
+# Optional extras are listed at the bottom and are NOT required to run.
+
+# --- core ---------------------------------------------------------------
+fastapi>=0.115
+uvicorn[standard]>=0.30
+sqlalchemy>=2.0
+pydantic>=2.7
+python-multipart>=0.0.9
+httpx>=0.27
+cryptography>=42
+keyring>=24
+alembic>=1.13
+psycopg[binary]>=3.1
+
+# --- CLI ----------------------------------------------------------------
+typer>=0.12
+rich>=13
+textual>=8.2.8
+
+# --- MCP (Model Context Protocol) servers --------------------------------
+mcp>=1.0
+
+# --- Agent orchestration (plan -> act -> verify work loop) ----------------
+langgraph>=1.0
+langchain-core>=1.9.6
+
+# --- dev / test ---------------------------------------------------------
+pytest>=8
+pytest-asyncio>=0.23
+
+# ---------------------------------------------------------------------------
+# Optional — install only what you need. LOOP reports missing engines
+# transparently in the GUI/CLI and never fakes a scanner result.
+# ---------------------------------------------------------------------------
+# Real scanner engines (python packages):
+#   pip install yara-python bandit semgrep pip-audit
+# yara-python            # built-in YARA rules (backend/scanner/rules/suspicious.yar)
+# bandit                 # Python static analysis
+# semgrep                # multi-language SAST
+# pip-audit              # dependency vulnerability audit
+# playwright             # computer-use agent (then run: python -m playwright install chromium)
+#   psycopg[binary]        # (installed below) PostgreSQL / Neon backend
+
+# External scanners are standalone programs detected on PATH:
+#   ClamAV (clamscan / freshclam), npm (npm audit)
+# On Windows: winget install ClamAV.ClamAV, then seed the DB to
+#   %LOCALAPPDATA%\LOOP\clamav\database (see docs/TROUBLESHOOTING.md)

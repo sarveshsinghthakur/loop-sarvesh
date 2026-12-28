@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Node
+node_modules/
+npm-debug.log*
+frontend/.next/
+frontend/out/
+
+# Local data / secrets
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.sqlite3
+reports/
+test_output.txt
+frontend/tsconfig.tsbuildinfo
+loop-transcript-*.md
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
