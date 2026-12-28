@@ -47,6 +47,10 @@ python -m uvicorn backend.api.app:app --host 127.0.0.1 --port 8765
 
 Then open **http://127.0.0.1:8765**. The API docs are at `/api/docs`.
 
+A static copy of the interface is online at
+**https://loop-gui.netlify.app**. It is only the screen: chat, scanning and
+connectors need the LOOP server on your computer. Start it with `loop --gui`.
+
 A fresh install is empty: no AI provider, no connector account and no API key
 comes with the package. Add your own provider and connectors in Settings or on
 the Connectors page. Keys are stored in your own encrypted vault on this
