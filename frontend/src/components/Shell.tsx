@@ -49,6 +49,60 @@ function focusComposer() {
   window.dispatchEvent(new CustomEvent("loop:focus-composer"));
 }
 
+// The GUI needs the LOOP server on the same machine. On a hosted page (Vercel,
+// Netlify) there is no server, so show install steps instead of an error.
+function isHostedPage(): boolean {
+  if (typeof window === "undefined") return false;
+  const host = window.location.hostname;
+  return !["localhost", "127.0.0.1", "::1", "[::1]"].includes(host);
+}
+
+function HostedLanding() {
+  const local = `http://127.0.0.1:8765`;
+  return (
+    <div className="center" style={{ minHeight: "100dvh", padding: 24, background: "var(--canvas)" }}>
+      <div className="card" style={{ maxWidth: 620, width: "100%", borderRadius: 28, padding: 28 }}>
+        <div className="row gap-12" style={{ marginBottom: 16 }}>
+          <LoopLogo size={44} />
+          <div>
+            <div className="topbar-title">LOOP runs on your computer</div>
+            <div className="small muted" style={{ marginTop: 2 }}>Local-first AI agent platform</div>
+          </div>
+        </div>
+
+        <p className="muted" style={{ lineHeight: 1.65, fontSize: 13.5, marginBottom: 14 }}>
+          This page is only the interface. Chat, scanning and connectors need the LOOP
+          server on your own machine, so your keys and files never leave your computer.
+        </p>
+
+        <div className="tiny faint" style={{ marginBottom: 6, letterSpacing: 0.4 }}>1. INSTALL</div>
+        <pre className="code">{`pip install loop-sarvesh`}</pre>
+
+        <div className="tiny faint" style={{ margin: "14px 0 6px", letterSpacing: 0.4 }}>2. START THE APP</div>
+        <pre className="code">{`loop --gui`}</pre>
+
+        <div className="tiny faint" style={{ margin: "14px 0 6px", letterSpacing: 0.4 }}>3. OPEN IT</div>
+        <p className="muted small" style={{ lineHeight: 1.6, marginBottom: 14 }}>
+          The browser opens <span className="mono">{local}</span> by itself. You can also open it now,
+          after the server starts.
+        </p>
+
+        <div className="row wrap gap-8">
+          <a className="btn btn-primary" href={local}>Open my local LOOP</a>
+          <a className="btn" href="https://pypi.org/project/loop-sarvesh/" target="_blank" rel="noreferrer">PyPI</a>
+          <a className="btn" href="https://github.com/sarveshsinghthakur/loop-sarvesh" target="_blank" rel="noreferrer">GitHub</a>
+          <a className="btn" href="https://loop-agentic-ai.vercel.app" target="_blank" rel="noreferrer">Website</a>
+        </div>
+
+        <div className="tiny faint" style={{ marginTop: 16, lineHeight: 1.6 }}>
+          A fresh install has no AI provider, no connector and no API key. Add your own
+          in Settings, and they stay in your local vault.
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // Pages offered by the command center, taken from the navigation list.
 export const PAGES = NAV.filter((item) => "href" in item).map((item) => ({
   href: (item as { href: string }).href,
@@ -63,6 +117,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const [navOpen, setNavOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [recentChats, setRecentChats] = useState<any[]>([]);
+  const [hostedPage, setHostedPage] = useState(false);
+
+  // Set after mount so the server HTML and the first client render match.
+  useEffect(() => {
+    setHostedPage(isHostedPage());
+  }, []);
 
   // Inspector is visible on desktop and collapsed by default on narrow screens.
   useEffect(() => {
@@ -141,6 +201,10 @@ export function Shell({ children }: { children: React.ReactNode }) {
     setNavOpen(false);
     if (pathname !== "/") router.push("/");
   }, [app, pathname, router]);
+
+  if (hostedPage) {
+    return <HostedLanding />;
+  }
 
   if (app.bootError) {
     return (
