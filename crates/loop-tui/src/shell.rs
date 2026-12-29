@@ -29,11 +29,21 @@ pub enum Update {
     Done,
     /// The ask failed. The text says why.
     Failed(String),
+    /// A short note from a slash command.
+    Note(String),
 }
 
 /// The way to a model: the screen sends prompts, and reads the answer back.
+/// A message sent from the screen to the worker thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Prompt(String),
+    SetModel(String),
+    ClearHistory,
+}
+
 pub struct Bridge {
-    pub prompts: std::sync::mpsc::Sender<String>,
+    pub commands: std::sync::mpsc::Sender<Command>,
     pub updates: std::sync::mpsc::Receiver<Update>,
 }
 
@@ -83,17 +93,32 @@ impl App {
         self.status = "Ready. Enter sends to the model.".to_string();
     }
 
-    /// Send the input line to the model. Returns true when it was sent.
+    /// True when Enter should send the current input.
+    pub fn ready_to_send(&self) -> bool {
+        if self.input.trim().is_empty() || self.sending {
+            return false;
+        }
+        if !self.palette_open() {
+            return true;
+        }
+        // A completed command (with a space after the name) can run.
+        self.input.trim_end().ends_with(' ') || self.input.contains(' ')
+    }
+
+    /// Send the input line to the model, or run a slash command. Returns true when handled.
     pub fn submit(&mut self, bridge: Option<&Bridge>) -> bool {
         let text = self.input.trim().to_string();
-        if text.is_empty() || self.sending || self.palette_open() {
+        if text.is_empty() || self.sending {
             return false;
+        }
+        if text.starts_with('/') {
+            return self.run_slash(&text, bridge);
         }
         let Some(bridge) = bridge else {
             self.status = "No model is connected. Use `loop-rs chat` to talk to one.".to_string();
             return false;
         };
-        if bridge.prompts.send(text.clone()).is_err() {
+        if bridge.commands.send(Command::Prompt(text.clone())).is_err() {
             self.status = "The model worker is not there anymore.".to_string();
             return false;
         }
@@ -109,6 +134,98 @@ impl App {
             text: String::new(),
         });
         self.status = "Waiting for the model...".to_string();
+        true
+    }
+
+    fn run_slash(&mut self, line: &str, bridge: Option<&Bridge>) -> bool {
+        use crate::commands;
+        let Some((cmd, args)) = commands::parse(line) else {
+            let head = line.split_whitespace().next().unwrap_or(line);
+            self.lines.push(Line {
+                who: "note".into(),
+                text: format!("Unknown command {head}.", ),
+            });
+            self.input.clear();
+            return true;
+        };
+        if cmd.state == commands::State::NotPorted {
+            self.lines.push(Line {
+                who: "note".into(),
+                text: format!("/{} is not ported to the Rust CLI yet. It works in the Python app.", cmd.name),
+            });
+            self.input.clear();
+            return true;
+        }
+        self.input.clear();
+        match cmd.name {
+            "help" => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: "Type /help for the list; ready commands run here, others need loop-rs chat.".into(),
+                });
+            }
+            "model" => {
+                if args.is_empty() {
+                    self.lines.push(Line {
+                        who: "note".into(),
+                        text: format!("model  {}", self.model),
+                    });
+                } else if let Some(bridge) = bridge {
+                    if bridge.commands.send(Command::SetModel(args.clone())).is_ok() {
+                        self.sending = true;
+                        self.status = "Switching model...".to_string();
+                    } else {
+                        self.lines.push(Line {
+                            who: "note".into(),
+                            text: "The model worker is gone.".into(),
+                        });
+                    }
+                } else {
+                    self.model = args.clone();
+                    self.lines.push(Line {
+                        who: "note".into(),
+                        text: format!("model  {args}"),
+                    });
+                }
+            }
+            "clear" => {
+                self.lines.clear();
+                if let Some(bridge) = bridge {
+                    let _ = bridge.commands.send(Command::ClearHistory);
+                }
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: "screen cleared".into(),
+                });
+            }
+            "exit" => {
+                self.quit = true;
+            }
+            "status" => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!("model  {}  turns  {}", self.model, self.lines.len()),
+                });
+            }
+            "scan" => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: "/scan needs the terminal. Run it with `loop-rs chat`.".into(),
+                });
+            }
+            "new" | "history" | "run" | "export" => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!("/{} needs the terminal. Run it with `loop-rs chat`.", cmd.name),
+                });
+            }
+            other => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!("/{other} is not handled in the TUI yet."),
+                });
+            }
+        }
         true
     }
 
@@ -150,6 +267,14 @@ impl App {
                     text: format!("error: {reason}"),
                 });
                 self.status = "The ask failed. Press Esc to quit.".to_string();
+            }
+            Update::Note(text) => {
+                self.sending = false;
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text,
+                });
+                self.status = "Ready. Enter sends to the model.".to_string();
             }
         }
     }
@@ -250,8 +375,8 @@ impl App {
                 if self.input.trim().is_empty() {
                     return false;
                 }
-                if self.palette_open() {
-                    // Complete the command. Running it is the CLI's job.
+                if self.palette_open() && !self.ready_to_send() {
+                    // Complete the command name.
                     if let Some(command) = self.palette_selected() {
                         self.input = format!("/{} ", command.name);
                         self.status = format!("{} — {}", command.signature(), command.description);

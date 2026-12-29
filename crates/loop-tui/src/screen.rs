@@ -44,8 +44,7 @@ fn wait_for_key(app: &mut App, bridge: Option<&Bridge>) -> std::io::Result<()> {
             if key.kind == KeyEventKind::Release {
                 return Ok(());
             }
-            let sends =
-                key.code == KeyCode::Enter && !app.palette_open() && !app.input.trim().is_empty();
+            let sends = key.code == KeyCode::Enter && app.ready_to_send();
             app.on_key(key);
             if sends {
                 app.submit(bridge);
@@ -302,7 +301,7 @@ mod tests {
 
     #[test]
     fn an_answer_arrives_in_steps() {
-        let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<String>();
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<crate::shell::Command>();
         let (update_tx, update_rx) = std::sync::mpsc::channel::<Update>();
         let mut app = App::new();
         app.connect();
@@ -312,11 +311,11 @@ mod tests {
             ));
         }
         let bridge = Bridge {
-            prompts: prompt_tx,
+            commands: command_tx,
             updates: update_rx,
         };
         assert!(app.submit(Some(&bridge)));
-        assert_eq!(prompt_rx.recv().unwrap(), "hello");
+        assert_eq!(command_rx.recv().unwrap(), crate::shell::Command::Prompt("hello".to_string()));
         assert!(app.sending);
 
         update_tx.send(Update::Token("hi ".into())).unwrap();

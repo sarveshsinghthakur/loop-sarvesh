@@ -949,7 +949,7 @@ async fn ui(db_path: &Path) -> Result<()> {
     }
     app = app.with_sessions(sessions);
 
-    // One thread owns the chat with the model. The screen sends a prompt and
+    // One thread owns the chat with the model. The screen sends a command and
     // reads the answer back in steps, so a slow answer does not freeze the
     // screen.
     let mut bridge = None;
@@ -961,7 +961,7 @@ async fn ui(db_path: &Path) -> Result<()> {
                 if model.is_empty() { None } else { Some(model) },
                 "You are LOOP, a careful coding assistant. Answer briefly.",
             );
-            let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<String>();
+            let (command_tx, command_rx) = std::sync::mpsc::channel::<loop_tui::Command>();
             let (update_tx, update_rx) = std::sync::mpsc::channel::<loop_tui::Update>();
             std::thread::spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -975,19 +975,31 @@ async fn ui(db_path: &Path) -> Result<()> {
                     }
                 };
                 runtime.block_on(async move {
-                    // The prompt channel closes when the screen quits.
-                    while let Ok(prompt) = prompt_rx.recv() {
-                        let answer = chat
-                            .send(&prompt, |token| {
-                                let _ = update_tx.send(loop_tui::Update::Token(token.to_string()));
-                            })
-                            .await;
-                        match answer {
-                            Ok(_) => {
-                                let _ = update_tx.send(loop_tui::Update::Done);
+                    // The command channel closes when the screen quits.
+                    while let Ok(cmd) = command_rx.recv() {
+                        match cmd {
+                            loop_tui::Command::Prompt(prompt) => {
+                                let answer = chat
+                                    .send(&prompt, |token| {
+                                        let _ = update_tx.send(loop_tui::Update::Token(token.to_string()));
+                                    })
+                                    .await;
+                                match answer {
+                                    Ok(_) => {
+                                        let _ = update_tx.send(loop_tui::Update::Done);
+                                    }
+                                    Err(e) => {
+                                        let _ = update_tx.send(loop_tui::Update::Failed(e.to_string()));
+                                    }
+                                }
                             }
-                            Err(e) => {
-                                let _ = update_tx.send(loop_tui::Update::Failed(e.to_string()));
+                            loop_tui::Command::SetModel(name) => {
+                                chat.set_model(&name);
+                                let _ = update_tx.send(loop_tui::Update::Note(format!("model  {name}")));
+                            }
+                            loop_tui::Command::ClearHistory => {
+                                chat.clear_history();
+                                let _ = update_tx.send(loop_tui::Update::Note("history cleared".to_string()));
                             }
                         }
                     }
@@ -995,7 +1007,7 @@ async fn ui(db_path: &Path) -> Result<()> {
             });
             app.connect();
             bridge = Some(loop_tui::Bridge {
-                prompts: prompt_tx,
+                commands: command_tx,
                 updates: update_rx,
             });
         }
