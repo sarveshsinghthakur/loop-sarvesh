@@ -283,7 +283,17 @@ impl App {
                     format!("model  {}  turns  {}", self.model, self.lines.len()),
                 ));
             }
-            "new" | "history" | "scan" | "run" | "export" => {
+            "new" => {
+                self.lines.clear();
+                self.answer.clear();
+                self.conversation_messages.clear();
+                self.selected_conversation = None;
+                if let Some(tx) = &self.command_tx {
+                    let _ = tx.send(Command::ClearHistory);
+                }
+                self.status = "New session started.".to_string();
+            }
+            "history" | "scan" | "run" | "export" => {
                 self.lines.push((
                     "note".to_string(),
                     format!(
