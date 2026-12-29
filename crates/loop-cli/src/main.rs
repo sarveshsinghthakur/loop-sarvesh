@@ -6,6 +6,8 @@
 //!   loop-rs models
 //!   loop-rs chat "explain this file"
 //!   loop-rs agent run "fix the failing test"
+//!   loop-rs tool list
+//!   loop-rs tool run cargo -- test --workspace
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -72,6 +74,77 @@ enum Command {
         #[command(subcommand)]
         action: AgentAction,
     },
+    /// Use the file and shell tools by hand.
+    Tool {
+        /// Workspace root. Defaults to the current folder.
+        #[arg(long, global = true)]
+        root: Option<PathBuf>,
+        /// Approve sensitive tools without a question. Use with care.
+        #[arg(long, global = true)]
+        yes: bool,
+        #[command(subcommand)]
+        action: ToolAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ToolAction {
+    /// List every tool, its risk and its input fields.
+    List,
+    /// Read a file.
+    Read {
+        path: String,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: u64,
+    },
+    /// Create or replace a file. `--content -` reads standard input.
+    Write {
+        path: String,
+        #[arg(long)]
+        content: String,
+    },
+    /// Replace one exact piece of text.
+    Edit {
+        path: String,
+        #[arg(long)]
+        old: String,
+        #[arg(long)]
+        new: String,
+    },
+    /// List a folder. Defaults to the workspace root.
+    Ls {
+        #[arg(default_value = ".")]
+        path: String,
+    },
+    /// Make a folder.
+    Mkdir { path: String },
+    /// Copy a file or folder.
+    Copy {
+        from: String,
+        to: String,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Move or rename.
+    Move { from: String, to: String },
+    /// Delete a file or folder.
+    Rm { path: String },
+    /// Search text files.
+    Search {
+        pattern: String,
+        #[arg(default_value = ".")]
+        path: String,
+    },
+    /// Run one program with arguments, for example `tool run cargo -- test`.
+    Run {
+        program: String,
+        #[arg(last = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -137,6 +210,7 @@ async fn main() -> Result<()> {
             )
             .await?;
         }
+        Command::Tool { root, yes, action } => tool(root, yes, action).await?,
         Command::Agent { action } => match action {
             AgentAction::Run {
                 task,
@@ -432,6 +506,82 @@ async fn agent_run(db_path: &Path, options: AgentOptions) -> Result<()> {
     if let Some(remaining) = &report.remaining {
         println!("left    {remaining}");
         std::process::exit(2);
+    }
+    Ok(())
+}
+
+async fn tool(root: Option<PathBuf>, yes: bool, action: ToolAction) -> Result<()> {
+    if matches!(action, ToolAction::List) {
+        for spec in loop_tools::TOOLS {
+            println!(
+                "{:<12}  {:<12}  {}",
+                spec.id,
+                spec.risk.as_str(),
+                spec.description
+            );
+            println!("{:<12}  input {}", "", spec.input_schema);
+        }
+        return Ok(());
+    }
+
+    let root = match root {
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+    let root = root.canonicalize().unwrap_or(root);
+    let tools = if yes {
+        loop_tools::Tools::unguarded(root.clone())
+    } else {
+        loop_tools::Tools::guarded(root.clone())
+    };
+    println!("root  {}", root.display());
+    if !yes {
+        println!("mode  ask (add --yes to approve sensitive tools)");
+    }
+
+    let result = match action {
+        ToolAction::List => unreachable!(),
+        ToolAction::Read { path, max_bytes } => tools.files().read_file(&path, Some(max_bytes))?,
+        ToolAction::Write { path, content } => {
+            let content = if content == "-" {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                text
+            } else {
+                content
+            };
+            tools.files().write_file(&path, &content)?
+        }
+        ToolAction::Edit { path, old, new } => tools.files().edit_file(&path, &old, &new)?,
+        ToolAction::Ls { path } => tools.files().list_dir(&path)?,
+        ToolAction::Mkdir { path } => tools.files().create_dir(&path)?,
+        ToolAction::Copy {
+            from,
+            to,
+            overwrite,
+        } => tools.files().copy_path(&from, &to, overwrite)?,
+        ToolAction::Move { from, to } => tools.files().move_path(&from, &to)?,
+        ToolAction::Rm { path } => tools.files().delete_path(&path)?,
+        ToolAction::Search { pattern, path } => tools.files().search(&pattern, &path)?,
+        ToolAction::Run {
+            program,
+            args,
+            cwd,
+            timeout,
+        } => {
+            let mut spec = loop_tools::shell::CommandSpec::new(program, args);
+            spec.cwd = cwd;
+            spec.timeout_s = timeout;
+            tools.shell().run(&spec).await?
+        }
+    };
+
+    println!("\n{}", result.summary);
+    if !result.output.is_empty() {
+        println!("\n{}", result.output);
+    }
+    if result.truncated {
+        println!("\n(output was cut)");
     }
     Ok(())
 }

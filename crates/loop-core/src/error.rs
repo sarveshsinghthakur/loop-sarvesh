@@ -14,6 +14,10 @@ pub enum LoopError {
     Provider(String),
     #[error("permission denied: {0}")]
     PermissionDenied(String),
+    #[error("tool error: {0}")]
+    Tool(String),
+    #[error("timeout: {0}")]
+    Timeout(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

@@ -171,7 +171,8 @@ Key columns already used by `loop-storage`:
 | `loop-storage` | reads the live DB, writes new chats | 2 tests; `loop-rs doctor` on the real file |
 | `loop-providers` | openai, anthropic, gemini; stream and non-stream; retry; key redaction | 12 tests against a local mock server |
 | `loop-agent` | work loop with a judge, round budget | 4 tests |
-| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run` | ran against a mock server |
+| `loop-tools` | read, write, edit, list, mkdir, copy, move, delete, search, run a program; approval gate | 8 tests; ran `tool` commands by hand |
+| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run`, `tool` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
 
 `loop-rs chat` streams the answer. Add `--save` to keep the chat in the
@@ -181,6 +182,12 @@ the `LOOP_API_KEY` environment variable; it is never written to disk.
 `loop-rs agent run` answers, then asks a judge model for `DONE` or
 `CONTINUE: <what is left>`. It stops after `--rounds` (default 4) and exits
 with code 2 when the work is not done.
+
+`loop-rs tool` gives the same file and shell tools to a human. Every tool
+stays inside `--root` (default: the current folder): a path that leaves it is
+refused, before any approval question. A write, edit, move, delete or program
+run asks for approval; without `--yes` it is denied. A program runs as
+executable plus argument list, never as one shell string.
 
 What is still not ported: file and shell tools, the approval gate, the other
 20 commands of the Python CLI, all 22 GUI screens, connectors and Loop-Dive.
