@@ -167,7 +167,7 @@ pub const COMMANDS: &[Command] = &[
     later("mcp", "[add]", "Manage MCP servers", "Integrations", &[]),
     later("plugins", "[list]", "Plugin manifests", "Integrations", &[]),
     later("attach", "[path]", "Attach a file", "Workspace", &[]),
-    later(
+    ready(
         "retry",
         "",
         "Regenerate the last answer",

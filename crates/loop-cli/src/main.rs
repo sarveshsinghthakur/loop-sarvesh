@@ -673,6 +673,24 @@ async fn slash(
                 Err(e) => println!("error: {e}"),
             }
         }
+        "retry" => {
+            let Some((question, _)) = transcript.last().cloned() else {
+                println!("Nothing to retry yet.");
+                return Ok(Slash::Keep);
+            };
+            transcript.pop();
+            match stream_reply(chat, &question).await {
+                Ok(answer) => {
+                    if let (Some(store), Some(id)) = (store, conversation_id.as_deref()) {
+                        let _ = store
+                            .append_message(id, Role::Assistant, &answer, Some(model))
+                            .await;
+                    }
+                    transcript.push((question, answer));
+                }
+                Err(e) => println!("\nerror: {e}"),
+            }
+        }
         "exit" => return Ok(Slash::Quit),
         other => println!("/{other} has no handler in the Rust CLI yet."),
     }
