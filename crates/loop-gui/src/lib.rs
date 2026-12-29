@@ -128,6 +128,14 @@ impl App {
                 if enter && !self.input.trim().is_empty() {
                     self.submit();
                 }
+                if ui.button("New").clicked() && self.command_tx.is_some() {
+                    self.lines.clear();
+                    self.answer.clear();
+                    if let Some(tx) = &self.command_tx {
+                        let _ = tx.send(Command::ClearHistory);
+                    }
+                    self.status = "New session started. Turns are not saved yet.".to_string();
+                }
                 ui.label(&self.status);
             });
         });

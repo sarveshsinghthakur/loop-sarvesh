@@ -176,7 +176,7 @@ Key columns already used by `loop-storage`:
 | `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV, YARA and Windows Defender engines, JSON report, verdict with exit code, quarantine with a manifest | 26 tests on synthetic files; real scans of a page, a text file and a fake program |
 | `loop-verifier` | acceptance criteria checked with real evidence: file exists, text found, SHA-256 match, program exit code; paths stay in the root; commands ask first | 12 tests on a temp folder |
 | `loop-tui` | chat screen: sessions, turns, input line, command palette, keys, streaming answer from one worker thread | 9 tests, drawn with the Ratatui test backend |
-| `loop-gui` | egui/eframe desktop shell: chat, history, models and settings tabs, reading sessions, conversations and providers from the database | builds; `loop-gui` binary opens a window |
+| `loop-gui` | egui/eframe desktop: chat with slash commands, history, models, settings (read/write); streams answers from a worker thread; loads messages | builds; `loop-gui` binary opens a window |
 | `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat` with slash commands, `ui`, `verify`, `agent run`, `tool`, `download`, `security`, `commands` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
 
