@@ -12,14 +12,13 @@
 //!   loop-rs security scan-url https://example.com/
 //!   loop-rs commands
 
-mod commands;
-
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use loop_agent::{Chat, Config as AgentConfig, Engine};
 use loop_core::{LoopPaths, Role};
 use loop_providers::{Client, ProviderConfig};
 use loop_storage::{ProviderRow, Store};
+use loop_tui::commands;
 use std::io::{stdout, Write};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
@@ -37,6 +36,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Open the chat screen in the terminal.
+    Ui,
     /// List the slash commands of the chat screen.
     Commands {
         /// Show only the commands that match this text.
@@ -262,6 +263,7 @@ async fn main() -> Result<()> {
     let db_path = cli.db.unwrap_or_else(|| paths.database());
 
     match cli.command.unwrap_or(Command::Doctor) {
+        Command::Ui => ui(&db_path).await?,
         Command::Commands { query } => list_commands(&query.join(" ")),
         Command::Doctor => doctor(&paths, &db_path).await?,
         Command::History { limit } => history(&db_path, limit).await?,
@@ -816,6 +818,46 @@ fn write_transcript(path: &Path, transcript: &[(String, String)]) -> Result<()> 
         text.push_str("(no turns yet)\n");
     }
     std::fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+/// Open the chat screen and show the saved sessions.
+async fn ui(db_path: &Path) -> Result<()> {
+    let store = Store::open(db_path).await?;
+    let mut app = loop_tui::App::new();
+    let mut sessions = Vec::new();
+    for chat in store.list_conversations(50).await? {
+        sessions.push(loop_tui::SessionRow {
+            id: chat.id,
+            title: chat.title.unwrap_or_else(|| "(untitled)".into()),
+            when: chat.updated_at.unwrap_or_default(),
+            agent: chat.agent.unwrap_or_else(|| "-".into()),
+        });
+    }
+    app.model = store
+        .default_provider()
+        .await
+        .map(|row| {
+            if row.default_model.is_empty() {
+                row.fallback_model
+            } else {
+                row.default_model
+            }
+        })
+        .unwrap_or_else(|_| "-".into());
+    if let Some(first) = sessions.first() {
+        let messages = store.list_messages(&first.id).await?;
+        for message in messages {
+            let who = match message.role {
+                Role::User => "you",
+                Role::Assistant => "loop",
+                _ => "note",
+            };
+            app = app.with_line(who, &message.content);
+        }
+    }
+    app = app.with_sessions(sessions);
+    tokio::task::spawn_blocking(move || loop_tui::run(app)).await??;
     Ok(())
 }
 

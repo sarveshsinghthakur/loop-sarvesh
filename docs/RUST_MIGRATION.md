@@ -174,7 +174,8 @@ Key columns already used by `loop-storage`:
 | `loop-tools` | read, write, edit, list, mkdir, copy, move, delete, search, run a program; approval gate | 8 tests; ran `tool` commands by hand |
 | `loop-download` | URL checks, redirect checks, size limit, quarantine, SHA-256 | 12 tests; one real download from example.com |
 | `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV, YARA and Windows Defender engines, JSON report, verdict with exit code, quarantine with a manifest | 26 tests on synthetic files; real scans of a page, a text file and a fake program |
-| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat` with slash commands, `agent run`, `tool`, `download`, `security`, `commands` | ran against a mock server and a temp folder |
+| `loop-tui` | chat screen shell: sessions, turns, input line, command palette, keys | 8 tests, drawn with the Ratatui test backend |
+| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat` with slash commands, `ui`, `agent run`, `tool`, `download`, `security`, `commands` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
 
 `loop-rs chat` streams the answer. Add `--save` to keep the chat in the
@@ -259,6 +260,18 @@ nothing. Without an engine the verdict is `PARTIALLY_SCANNED`, and the report
 lists the engines that did not run. `NO_DETECTIONS` is reserved for a clean
 result from an engine. An engine that fails makes the verdict no better.
 
+### Chat screen
+
+`loop-rs ui` opens the chat screen. It shows the saved sessions in a sidebar,
+the turns of the newest session, an input line and a status line. Type `/` to
+open the command palette, `Tab` to complete a command, `Up`/`Down` to move,
+`Esc` to clear or quit.
+
+The screen reads the database. It does not send a message to a model yet, and
+its status line says so. Nothing on the screen pretends that a message was
+sent. The screen was drawn in tests with the Ratatui test backend; it was not
+yet opened in a real terminal window.
+
 ### Quarantine
 
 `loop-rs security remediate <path>` scans the file, then moves it into the
@@ -271,7 +284,7 @@ quarantine folder is refused.
 
 ## 7. Next actions
 
-1. Add the Ratatui screen shell.
+1. Connect the chat screen to a model, with a streaming answer.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
 3. Port the commands that are still `later`, as their backends arrive.
