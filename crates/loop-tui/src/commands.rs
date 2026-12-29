@@ -126,7 +126,7 @@ pub const COMMANDS: &[Command] = &[
         "AI",
         &["agents"],
     ),
-    later("loop", "", "Toggle the work loop", "AI", &[]),
+    ready("loop", "", "Toggle the work loop", "AI", &[]),
     later("team", "<objective>", "Run a team of agents", "AI", &[]),
     later("schedule", "<request>", "Schedule a task", "Actions", &[]),
     later("tasks", "[list]", "List scheduled tasks", "Actions", &[]),

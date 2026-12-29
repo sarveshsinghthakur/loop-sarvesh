@@ -73,6 +73,8 @@ pub struct App {
     pub compact: bool,
     /// Theme name.
     pub theme: String,
+    /// Work loop enabled.
+    pub work_loop: bool,
 }
 
 impl App {
@@ -93,6 +95,7 @@ impl App {
             show_sidebar: true,
             compact: false,
             theme: "dark".to_string(),
+            work_loop: false,
         }
     }
 
@@ -269,6 +272,13 @@ impl App {
                 self.lines.push(Line {
                     who: "note".into(),
                     text: format!("rust  {}  model  {}", env!("CARGO_PKG_VERSION"), self.model),
+                });
+            }
+            "loop" => {
+                self.work_loop = !self.work_loop;
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!("work loop  {}", if self.work_loop { "on" } else { "off" }),
                 });
             }
             "exit" => {
