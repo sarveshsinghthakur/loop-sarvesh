@@ -265,6 +265,12 @@ impl App {
                     text: "/settings needs the terminal. Run it with `loop-rs chat`.".into(),
                 });
             }
+            "doctor" => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!("rust  {}  model  {}", env!("CARGO_PKG_VERSION"), self.model),
+                });
+            }
             "exit" => {
                 self.quit = true;
             }

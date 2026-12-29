@@ -284,6 +284,12 @@ impl App {
                     format!("model  {}  turns  {}", self.model, self.lines.len()),
                 ));
             }
+            "doctor" => {
+                self.lines.push((
+                    "note".to_string(),
+                    format!("loop-gui  {}  model  {}", env!("CARGO_PKG_VERSION"), self.model),
+                ));
+            }
             "new" => {
                 self.lines.clear();
                 self.answer.clear();
