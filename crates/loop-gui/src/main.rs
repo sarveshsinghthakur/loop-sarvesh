@@ -85,6 +85,18 @@ async fn main() -> eframe::Result<()> {
                             conversation_id = None;
                             let _ = update_tx.send(Update::Note("history cleared".to_string()));
                         }
+                        Command::ResumeConversation(id) => {
+                            chat.clear_history();
+                            if let Some(store) = &store {
+                                if let Ok(msgs) = store.list_messages(&id).await {
+                                    for m in &msgs {
+                                        chat.seed(m.role, m.content.clone());
+                                    }
+                                }
+                            }
+                            conversation_id = Some(id);
+                            let _ = update_tx.send(Update::Note("resumed conversation".to_string()));
+                        }
                     }
                 }
             });

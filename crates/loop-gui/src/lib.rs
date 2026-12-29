@@ -31,6 +31,7 @@ pub enum Command {
     Prompt(String),
     SetModel(String),
     ClearHistory,
+    ResumeConversation(String),
 }
 
 #[derive(Default)]
@@ -499,6 +500,27 @@ impl App {
 
         egui::CentralPanel::default_margins().show(ui, |ui| {
             ui.heading("Messages");
+            if let Some(id) = self.selected_conversation.clone() {
+                if ui.button("Open in chat").clicked() {
+                    // Load the messages into the chat tab.
+                    let mut lines = Vec::new();
+                    for (who, text) in &self.conversation_messages {
+                        let label = match who.as_str() {
+                            "user" => "you",
+                            "assistant" => "loop",
+                            _ => "note",
+                        };
+                        lines.push((label.to_string(), text.clone()));
+                    }
+                    self.lines = lines;
+                    self.answer.clear();
+                    self.tab = Tab::Chat;
+                    if let Some(tx) = &self.command_tx {
+                        let _ = tx.send(Command::ResumeConversation(id));
+                    }
+                    self.status = "Resumed conversation in chat.".to_string();
+                }
+            }
             if self.loading_messages {
                 ui.label("Loading...");
             } else if self.conversation_messages.is_empty() {
