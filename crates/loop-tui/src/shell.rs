@@ -253,6 +253,12 @@ impl App {
                     text: "Copy the last answer from the GUI, or select it in the terminal.".into(),
                 });
             }
+            "permissions" => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: "Tools stay inside the workspace root; sensitive tools ask first.".into(),
+                });
+            }
             "exit" => {
                 self.quit = true;
             }
