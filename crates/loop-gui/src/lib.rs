@@ -131,10 +131,12 @@ impl App {
                 if ui.button("New").clicked() && self.command_tx.is_some() {
                     self.lines.clear();
                     self.answer.clear();
+                    self.conversation_messages.clear();
+                    self.selected_conversation = None;
                     if let Some(tx) = &self.command_tx {
                         let _ = tx.send(Command::ClearHistory);
                     }
-                    self.status = "New session started. Turns are not saved yet.".to_string();
+                    self.status = "New session started.".to_string();
                 }
                 ui.label(&self.status);
             });

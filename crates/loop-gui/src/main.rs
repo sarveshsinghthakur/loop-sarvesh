@@ -27,6 +27,8 @@ async fn main() -> eframe::Result<()> {
         );
         let (command_tx, command_rx) = std::sync::mpsc::channel::<Command>();
         let (update_tx, update_rx) = std::sync::mpsc::channel::<Update>();
+        let db_for_worker = db_path.clone();
+        let model_for_worker = model.clone();
         std::thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -39,16 +41,34 @@ async fn main() -> eframe::Result<()> {
                 }
             };
             runtime.block_on(async move {
+                // Open the database for saving turns, if possible.
+                let store = loop_storage::Store::open_rw(&db_for_worker).await.ok();
+                let mut conversation_id: Option<String> = None;
                 while let Ok(cmd) = command_rx.recv() {
                     match cmd {
                         Command::Prompt(prompt) => {
+                            // Save the user turn when storage is open.
+                            if let (Some(store), None) = (&store, conversation_id.as_ref()) {
+                                if let Ok(id) = store
+                                    .create_conversation("Rust chat", "assistant", &model_for_worker, None)
+                                    .await
+                                {
+                                    conversation_id = Some(id);
+                                }
+                            }
+                            if let (Some(store), Some(id)) = (&store, conversation_id.as_deref()) {
+                                let _ = store.append_message(id, loop_core::Role::User, &prompt, Some(&model_for_worker)).await;
+                            }
                             let answer = chat
                                 .send(&prompt, |token| {
                                     let _ = update_tx.send(Update::Token(token.to_string()));
                                 })
                                 .await;
                             match answer {
-                                Ok(_) => {
+                                Ok(text) => {
+                                    if let (Some(store), Some(id)) = (&store, conversation_id.as_deref()) {
+                                        let _ = store.append_message(id, loop_core::Role::Assistant, &text, Some(&model_for_worker)).await;
+                                    }
                                     let _ = update_tx.send(Update::Done);
                                 }
                                 Err(e) => {
@@ -62,6 +82,7 @@ async fn main() -> eframe::Result<()> {
                         }
                         Command::ClearHistory => {
                             chat.clear_history();
+                            conversation_id = None;
                             let _ = update_tx.send(Update::Note("history cleared".to_string()));
                         }
                     }
