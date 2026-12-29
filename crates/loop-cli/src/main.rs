@@ -673,6 +673,31 @@ async fn slash(
                 Err(e) => println!("error: {e}"),
             }
         }
+        "doctor" => {
+            let paths = LoopPaths::discover();
+            println!("loop-rs {}", env!("CARGO_PKG_VERSION"));
+            println!("data folder   {}", paths.display_root());
+            println!("database      {}", paths.database().display());
+            if let Some(store) = store {
+                if let Ok((c, m, p)) = store.counts().await {
+                    println!("conversations {c}");
+                    println!("messages      {m}");
+                    println!("providers     {p}");
+                }
+            }
+            let engines = loop_security::detected_engines();
+            if engines.is_empty() {
+                println!("engines   none");
+            } else {
+                for e in &engines {
+                    let place = e.program().map(|p| p.display().to_string()).unwrap_or_else(|| "-".into());
+                    println!("engines   {} at {place}", e.name());
+                }
+            }
+            for line in loop_security::engine::missing_engines() {
+                println!("not run   {line}");
+            }
+        }
         "retry" => {
             let Some((question, _)) = transcript.last().cloned() else {
                 println!("Nothing to retry yet.");

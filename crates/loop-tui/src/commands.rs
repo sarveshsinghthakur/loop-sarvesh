@@ -186,7 +186,7 @@ pub const COMMANDS: &[Command] = &[
         "Settings",
         &["config"],
     ),
-    later("doctor", "", "Run diagnostics", "Settings", &["diag"]),
+    ready("doctor", "", "Run diagnostics", "Settings", &["diag"]),
 ];
 
 /// Find a command by name or alias, with or without the leading `/`.
