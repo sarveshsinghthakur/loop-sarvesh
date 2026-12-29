@@ -517,6 +517,7 @@ async fn repl(
     println!("Type a message. Type /help for commands, /exit to stop.");
     let mut transcript: Vec<(String, String)> = Vec::new();
     let mut model = model.to_string();
+    let mut pending_attach: Option<String> = None;
     loop {
         print!("\nyou> ");
         stdout().flush()?;
@@ -536,6 +537,7 @@ async fn repl(
                 &mut conversation_id,
                 &mut model,
                 &mut transcript,
+                &mut pending_attach,
                 &line,
             )
             .await?;
@@ -544,12 +546,17 @@ async fn repl(
             }
             continue;
         }
+        let prompt = if let Some(att) = pending_attach.take() {
+            format!("[Attached file]\n{}\n\n{}", att, line)
+        } else {
+            line.clone()
+        };
         if let (Some(store), Some(id)) = (store, conversation_id.as_deref()) {
             store
-                .append_message(id, Role::User, &line, Some(&model))
+                .append_message(id, Role::User, &prompt, Some(&model))
                 .await?;
         }
-        match stream_reply(chat, &line).await {
+        match stream_reply(chat, &prompt).await {
             Ok(answer) => {
                 if let (Some(store), Some(id)) = (store, conversation_id.as_deref()) {
                     store
@@ -595,6 +602,7 @@ async fn slash(
     conversation_id: &mut Option<String>,
     model: &mut String,
     transcript: &mut Vec<(String, String)>,
+    pending_attach: &mut Option<String>,
     line: &str,
 ) -> Result<Slash> {
     use commands::State;
@@ -760,6 +768,20 @@ async fn slash(
                     transcript.push((question, answer));
                 }
                 Err(e) => println!("\nerror: {e}"),
+            }
+        }
+        "attach" => {
+            let path = args.trim();
+            if path.is_empty() {
+                println!("Usage: /attach <path>");
+            } else {
+                match std::fs::read_to_string(path) {
+                    Ok(content) => {
+                        println!("Attached {} ({} bytes).", path, content.len());
+                        *pending_attach = Some(content);
+                    }
+                    Err(e) => println!("Could not read {path}: {e}"),
+                }
             }
         }
         "exit" => return Ok(Slash::Quit),
