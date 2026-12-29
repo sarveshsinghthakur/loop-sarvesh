@@ -69,6 +69,8 @@ pub struct App {
     pub connected: bool,
     /// Show the sessions sidebar in the TUI.
     pub show_sidebar: bool,
+    /// Compact layout (less spacing).
+    pub compact: bool,
 }
 
 impl App {
@@ -87,6 +89,7 @@ impl App {
             answer: String::new(),
             connected: false,
             show_sidebar: true,
+            compact: false,
         }
     }
 
@@ -213,6 +216,13 @@ impl App {
                 self.lines.push(Line {
                     who: "note".into(),
                     text: format!("sidebar  {}", if self.show_sidebar { "on" } else { "off" }),
+                });
+            }
+            "compact" => {
+                self.compact = !self.compact;
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!("compact  {}", if self.compact { "on" } else { "off" }),
                 });
             }
             "exit" => {
