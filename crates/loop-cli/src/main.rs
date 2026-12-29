@@ -948,7 +948,63 @@ async fn ui(db_path: &Path) -> Result<()> {
         }
     }
     app = app.with_sessions(sessions);
-    tokio::task::spawn_blocking(move || loop_tui::run(app)).await??;
+
+    // One thread owns the chat with the model. The screen sends a prompt and
+    // reads the answer back in steps, so a slow answer does not freeze the
+    // screen.
+    let mut bridge = None;
+    match build_client(db_path, None, None, "openai", None, None).await {
+        Ok(client) => {
+            let model = client.config().model_or(None);
+            let mut chat = Chat::new(
+                client,
+                if model.is_empty() { None } else { Some(model) },
+                "You are LOOP, a careful coding assistant. Answer briefly.",
+            );
+            let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<String>();
+            let (update_tx, update_rx) = std::sync::mpsc::channel::<loop_tui::Update>();
+            std::thread::spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        let _ = update_tx.send(loop_tui::Update::Failed(e.to_string()));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    // The prompt channel closes when the screen quits.
+                    while let Ok(prompt) = prompt_rx.recv() {
+                        let answer = chat
+                            .send(&prompt, |token| {
+                                let _ = update_tx.send(loop_tui::Update::Token(token.to_string()));
+                            })
+                            .await;
+                        match answer {
+                            Ok(_) => {
+                                let _ = update_tx.send(loop_tui::Update::Done);
+                            }
+                            Err(e) => {
+                                let _ = update_tx.send(loop_tui::Update::Failed(e.to_string()));
+                            }
+                        }
+                    }
+                });
+            });
+            app.connect();
+            bridge = Some(loop_tui::Bridge {
+                prompts: prompt_tx,
+                updates: update_rx,
+            });
+        }
+        Err(e) => {
+            eprintln!("note: no model is connected ({e}). The screen shows the saved turns only.");
+        }
+    }
+
+    tokio::task::spawn_blocking(move || loop_tui::run(app, bridge)).await??;
     Ok(())
 }
 

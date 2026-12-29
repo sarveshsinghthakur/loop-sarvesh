@@ -1,6 +1,6 @@
 //! Draw the chat screen, and run the key loop.
 
-use crate::shell::App;
+use crate::shell::{App, Bridge};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line as TextLine, Span};
@@ -8,13 +8,14 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 /// Run the screen until the user quits.
-pub fn run(mut app: App) -> std::io::Result<()> {
+pub fn run(mut app: App, bridge: Option<Bridge>) -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let result = loop {
         if let Err(e) = terminal.draw(|frame| draw(frame, &app)) {
             break Err(e);
         }
-        if let Err(e) = wait_for_key(&mut app) {
+        drain_updates(&mut app, bridge.as_ref());
+        if let Err(e) = wait_for_key(&mut app, bridge.as_ref()) {
             break Err(e);
         }
         if app.quit {
@@ -25,11 +26,30 @@ pub fn run(mut app: App) -> std::io::Result<()> {
     result
 }
 
-fn wait_for_key(app: &mut App) -> std::io::Result<()> {
-    use crossterm::event::{self, Event};
-    if event::poll(std::time::Duration::from_millis(250))? {
+/// Take every step of an answer that is ready.
+fn drain_updates(app: &mut App, bridge: Option<&Bridge>) {
+    let Some(bridge) = bridge else {
+        return;
+    };
+    while let Ok(update) = bridge.updates.try_recv() {
+        app.apply(update);
+    }
+}
+
+fn wait_for_key(app: &mut App, bridge: Option<&Bridge>) -> std::io::Result<()> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+    if event::poll(std::time::Duration::from_millis(100))? {
         if let Event::Key(key) = event::read()? {
+            // Windows sends a key release too; only the press counts.
+            if key.kind == KeyEventKind::Release {
+                return Ok(());
+            }
+            let sends =
+                key.code == KeyCode::Enter && !app.palette_open() && !app.input.trim().is_empty();
             app.on_key(key);
+            if sends {
+                app.submit(bridge);
+            }
         }
     }
     Ok(())
@@ -148,7 +168,11 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
-    let text = format!(" {}  ·  Esc clears or quits  ·  Tab completes", app.status);
+    let busy = if app.sending { "  ·  answering" } else { "" };
+    let text = format!(
+        " {}{busy}  ·  Esc clears or quits  ·  Tab completes",
+        app.status
+    );
     frame.render_widget(
         Paragraph::new(TextLine::from(Span::styled(
             text,
@@ -207,7 +231,7 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::{App, SessionRow};
+    use crate::shell::{App, SessionRow, Update};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -263,20 +287,53 @@ mod tests {
     }
 
     #[test]
-    fn enter_does_not_claim_to_send() {
+    fn enter_without_a_model_says_so_and_sends_nothing() {
         let mut app = App::new();
         for ch in "hello".chars() {
             app.on_key(crossterm::event::KeyEvent::from(
                 crossterm::event::KeyCode::Char(ch),
             ));
         }
-        app.on_key(crossterm::event::KeyEvent::from(
-            crossterm::event::KeyCode::Enter,
-        ));
-        assert_eq!(app.lines.len(), 1);
-        assert_eq!(app.lines[0].text, "hello");
-        assert!(app.status.contains("does not send"));
+        assert!(!app.submit(None));
+        assert!(app.lines.is_empty());
+        assert!(app.status.contains("No model is connected"));
         assert!(!app.quit);
+    }
+
+    #[test]
+    fn an_answer_arrives_in_steps() {
+        let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<String>();
+        let (update_tx, update_rx) = std::sync::mpsc::channel::<Update>();
+        let mut app = App::new();
+        app.connect();
+        for ch in "hello".chars() {
+            app.on_key(crossterm::event::KeyEvent::from(
+                crossterm::event::KeyCode::Char(ch),
+            ));
+        }
+        let bridge = Bridge {
+            prompts: prompt_tx,
+            updates: update_rx,
+        };
+        assert!(app.submit(Some(&bridge)));
+        assert_eq!(prompt_rx.recv().unwrap(), "hello");
+        assert!(app.sending);
+
+        update_tx.send(Update::Token("hi ".into())).unwrap();
+        update_tx.send(Update::Token("there".into())).unwrap();
+        drain_updates(&mut app, Some(&bridge));
+        assert_eq!(app.lines.last().unwrap().who, "loop");
+        assert_eq!(app.lines.last().unwrap().text, "hi there");
+
+        update_tx.send(Update::Done).unwrap();
+        drain_updates(&mut app, Some(&bridge));
+        assert!(!app.sending);
+        assert!(app.status.contains("complete"));
+
+        update_tx.send(Update::Failed("HTTP 401".into())).unwrap();
+        drain_updates(&mut app, Some(&bridge));
+        assert_eq!(app.lines.last().unwrap().who, "note");
+        assert!(app.lines.last().unwrap().text.contains("401"));
     }
 
     #[test]

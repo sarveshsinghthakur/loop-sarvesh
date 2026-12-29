@@ -20,6 +20,23 @@ pub struct Line {
     pub text: String,
 }
 
+/// One step of an answer that comes back from the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// More text of the answer.
+    Token(String),
+    /// The answer is complete.
+    Done,
+    /// The ask failed. The text says why.
+    Failed(String),
+}
+
+/// The way to a model: the screen sends prompts, and reads the answer back.
+pub struct Bridge {
+    pub prompts: std::sync::mpsc::Sender<String>,
+    pub updates: std::sync::mpsc::Receiver<Update>,
+}
+
 /// What the screen shows.
 pub struct App {
     pub sessions: Vec<SessionRow>,
@@ -34,6 +51,12 @@ pub struct App {
     pub quit: bool,
     /// The height of the chat pane on the last draw. A test can read it.
     pub last_height: u16,
+    /// True between a prompt and the end of the answer.
+    pub sending: bool,
+    /// The answer as it arrives.
+    pub answer: String,
+    /// True when a model is connected, so Enter can send.
+    pub connected: bool,
 }
 
 impl App {
@@ -44,11 +67,90 @@ impl App {
             lines: Vec::new(),
             input: String::new(),
             palette_index: 0,
-            status: "Ready. Enter does not send yet; use `loop-rs chat` to talk to a model."
-                .to_string(),
+            status: "Ready. No model is connected; use `loop-rs chat` to talk to one.".to_string(),
             model: "-".to_string(),
             quit: false,
             last_height: 0,
+            sending: false,
+            answer: String::new(),
+            connected: false,
+        }
+    }
+
+    /// Tell the screen that a model is ready for prompts.
+    pub fn connect(&mut self) {
+        self.connected = true;
+        self.status = "Ready. Enter sends to the model.".to_string();
+    }
+
+    /// Send the input line to the model. Returns true when it was sent.
+    pub fn submit(&mut self, bridge: Option<&Bridge>) -> bool {
+        let text = self.input.trim().to_string();
+        if text.is_empty() || self.sending || self.palette_open() {
+            return false;
+        }
+        let Some(bridge) = bridge else {
+            self.status = "No model is connected. Use `loop-rs chat` to talk to one.".to_string();
+            return false;
+        };
+        if bridge.prompts.send(text.clone()).is_err() {
+            self.status = "The model worker is not there anymore.".to_string();
+            return false;
+        }
+        self.input.clear();
+        self.answer.clear();
+        self.sending = true;
+        self.lines.push(Line {
+            who: "you".into(),
+            text,
+        });
+        self.lines.push(Line {
+            who: "loop".into(),
+            text: String::new(),
+        });
+        self.status = "Waiting for the model...".to_string();
+        true
+    }
+
+    /// Take one step of the answer from the model.
+    pub fn apply(&mut self, update: Update) {
+        match update {
+            Update::Token(text) => {
+                self.answer.push_str(&text);
+                if let Some(last) = self.lines.last_mut() {
+                    if last.who == "loop" {
+                        last.text = self.answer.clone();
+                        return;
+                    }
+                }
+                let answer = self.answer.clone();
+                self.lines.push(Line {
+                    who: "loop".into(),
+                    text: answer,
+                });
+            }
+            Update::Done => {
+                self.sending = false;
+                self.answer.clear();
+                self.status = "Answer complete. Enter sends another message.".to_string();
+            }
+            Update::Failed(reason) => {
+                self.sending = false;
+                self.answer.clear();
+                if let Some(last) = self.lines.last_mut() {
+                    if last.who == "loop" && last.text.is_empty() {
+                        last.who = "note".into();
+                        last.text = format!("error: {reason}");
+                        self.status = "The ask failed. Press Esc to quit.".to_string();
+                        return;
+                    }
+                }
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!("error: {reason}"),
+                });
+                self.status = "The ask failed. Press Esc to quit.".to_string();
+            }
         }
     }
 
@@ -155,12 +257,8 @@ impl App {
                         self.status = format!("{} — {}", command.signature(), command.description);
                     }
                 } else {
-                    let text = std::mem::take(&mut self.input);
-                    self.lines.push(Line {
-                        who: "you".into(),
-                        text,
-                    });
-                    self.status = "The screen shell does not send to a model yet.".into();
+                    // Sending needs the model, so the caller does it.
+                    return false;
                 }
             }
             _ => return false,

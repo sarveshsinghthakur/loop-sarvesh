@@ -175,7 +175,7 @@ Key columns already used by `loop-storage`:
 | `loop-download` | URL checks, redirect checks, size limit, quarantine, SHA-256 | 12 tests; one real download from example.com |
 | `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV, YARA and Windows Defender engines, JSON report, verdict with exit code, quarantine with a manifest | 26 tests on synthetic files; real scans of a page, a text file and a fake program |
 | `loop-verifier` | acceptance criteria checked with real evidence: file exists, text found, SHA-256 match, program exit code; paths stay in the root; commands ask first | 12 tests on a temp folder |
-| `loop-tui` | chat screen shell: sessions, turns, input line, command palette, keys | 8 tests, drawn with the Ratatui test backend |
+| `loop-tui` | chat screen: sessions, turns, input line, command palette, keys, streaming answer from one worker thread | 9 tests, drawn with the Ratatui test backend |
 | `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat` with slash commands, `ui`, `verify`, `agent run`, `tool`, `download`, `security`, `commands` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
 
@@ -289,10 +289,16 @@ the turns of the newest session, an input line and a status line. Type `/` to
 open the command palette, `Tab` to complete a command, `Up`/`Down` to move,
 `Esc` to clear or quit.
 
-The screen reads the database. It does not send a message to a model yet, and
-its status line says so. Nothing on the screen pretends that a message was
-sent. The screen was drawn in tests with the Ratatui test backend; it was not
-yet opened in a real terminal window.
+The screen reads the sessions from the database and sends the input line to
+the saved provider. One worker thread owns the chat with the model, so a slow
+answer does not freeze the screen: the answer arrives in steps and the status
+line shows `answering` until it is complete. Without a provider the screen
+says that no model is connected, and Enter sends nothing.
+
+The screen was drawn in tests with the Ratatui test backend, and the answer
+steps were tested with a channel. It was not yet opened in a real terminal
+window: this machine gave `winpty` no console size, so the interactive run is
+still unproven.
 
 ### Quarantine
 
@@ -306,7 +312,7 @@ quarantine folder is refused.
 
 ## 7. Next actions
 
-1. Connect the chat screen to a model, with a streaming answer.
+1. Open the chat screen in a real terminal, and fix what that run shows.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
 3. Port the commands that are still `later`, as their backends arrive.

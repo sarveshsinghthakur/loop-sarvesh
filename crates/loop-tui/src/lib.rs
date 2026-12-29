@@ -9,4 +9,4 @@ pub mod screen;
 pub mod shell;
 
 pub use screen::run;
-pub use shell::{App, Line, SessionRow};
+pub use shell::{App, Bridge, Line, SessionRow, Update};
