@@ -14,6 +14,7 @@ pub enum Tab {
     History,
     Models,
     Settings,
+    Security,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +54,9 @@ pub struct App {
     pub setting_value: String,
     pub engines: Vec<String>,
     pub missing_engines: Vec<String>,
+    pub scan_path: String,
+    pub scan_result: String,
+    pub scan_rx: Option<Receiver<String>>,
     pub db_path: Option<PathBuf>,
     pub connected: bool,
     pub sending: bool,
@@ -67,6 +71,7 @@ impl eframe::App for App {
         self.drain_updates();
         self.drain_messages();
         self.drain_settings();
+        self.drain_scan();
         self.handle_palette_keys(ui);
 
         egui::Panel::top("header").show(ui, |ui| {
@@ -79,6 +84,7 @@ impl eframe::App for App {
                     ("History", Tab::History),
                     ("Models", Tab::Models),
                     ("Settings", Tab::Settings),
+                    ("Security", Tab::Security),
                 ] {
                     if ui.selectable_label(self.tab == tab, label).clicked() {
                         self.tab = tab;
@@ -92,6 +98,7 @@ impl eframe::App for App {
             Tab::History => self.draw_history(ui),
             Tab::Models => self.draw_models(ui),
             Tab::Settings => self.draw_settings(ui),
+            Tab::Security => self.draw_security(ui),
         }
     }
 }
@@ -302,6 +309,15 @@ impl App {
         }
         for u in updates {
             self.apply(u);
+        }
+    }
+
+    fn drain_scan(&mut self) {
+        if let Some(rx) = &self.scan_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.scan_result = res;
+                self.scan_rx = None;
+            }
         }
     }
 
@@ -539,6 +555,56 @@ impl App {
                 self.status = "Saving...".to_string();
             }
             ui.label(&self.status);
+        });
+    }
+
+    fn draw_security(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.heading("Security scan");
+            ui.label("Scan one file on disk. Nothing is changed by the scan.");
+            ui.horizontal(|ui| {
+                ui.label("file");
+                ui.text_edit_singleline(&mut self.scan_path);
+            });
+            if ui.button("Scan").clicked()
+                && !self.scan_path.trim().is_empty()
+                && self.scan_rx.is_none()
+            {
+                let path = self.scan_path.trim().to_string();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.scan_rx = Some(rx);
+                self.scan_result = "Scanning...".to_string();
+                std::thread::spawn(move || {
+                    let res = (|| -> String {
+                        let report = match loop_security::scan_file_auto(std::path::Path::new(&path)) {
+                            Ok(r) => r,
+                            Err(e) => return format!("error: {e}"),
+                        };
+                        let mut out = String::new();
+                        out.push_str(&format!("name     {}\n", report.name));
+                        out.push_str(&format!("sha256   {}\n", report.sha256));
+                        out.push_str(&format!("kind     {} ({})\n", report.kind_name, report.mime));
+                        out.push_str(&format!("verdict  {}\n", report.verdict.as_str()));
+                        out.push_str(&format!("         {}\n", report.verdict.sentence()));
+                        if !report.findings.is_empty() {
+                            out.push_str("\nfindings\n");
+                            for f in &report.findings {
+                                out.push_str(&format!("  [{:<8}] {}\n", f.severity.as_str(), f.title));
+                            }
+                        }
+                        out.push_str(&format!("\nengines  {}\n", report.engines.join(", ")));
+                        if report.engines.is_empty() {
+                            out.push_str("No virus engine ran. This file is NOT virus-scanned.\n");
+                        }
+                        out
+                    })();
+                    let _ = tx.send(res);
+                });
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.label(&self.scan_result);
+            });
         });
     }
 
