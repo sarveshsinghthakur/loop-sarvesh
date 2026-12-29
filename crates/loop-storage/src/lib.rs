@@ -169,6 +169,29 @@ impl Store {
         Ok(row.map(|r| r.get::<String, _>("value")))
     }
 
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            "insert or replace into settings (key, value) values (?, ?)",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LoopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn list_settings(&self) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query("select key, value from settings order by key")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| LoopError::Storage(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<String, _>("key"), r.get::<String, _>("value")))
+            .collect())
+    }
+
     /// Full provider row, for making real requests.
     pub async fn get_provider(&self, id: &str) -> Result<ProviderRow> {
         let row = sqlx::query(

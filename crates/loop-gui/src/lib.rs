@@ -47,6 +47,10 @@ pub struct App {
     pub conversation_messages: Vec<(String, String)>,
     pub messages_rx: Option<Receiver<Vec<(String, String)>>>,
     pub loading_messages: bool,
+    pub settings: Vec<(String, String)>,
+    pub settings_rx: Option<Receiver<Result<(), String>>>,
+    pub setting_key: String,
+    pub setting_value: String,
     pub db_path: Option<PathBuf>,
     pub connected: bool,
     pub sending: bool,
@@ -60,6 +64,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_updates();
         self.drain_messages();
+        self.drain_settings();
         self.handle_palette_keys(ui);
 
         egui::Panel::top("header").show(ui, |ui| {
@@ -288,6 +293,27 @@ impl App {
         }
     }
 
+    fn drain_settings(&mut self) {
+        if let Some(rx) = &self.settings_rx {
+            if let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(()) => {
+                        self.status = "Setting saved.".to_string();
+                        // Update local list.
+                        if let Some(pos) = self.settings.iter().position(|(k, _)| k == &self.setting_key) {
+                            self.settings[pos].1 = self.setting_value.clone();
+                        } else {
+                            self.settings.push((self.setting_key.clone(), self.setting_value.clone()));
+                            self.settings.sort();
+                        }
+                    }
+                    Err(e) => self.status = format!("save failed: {e}"),
+                }
+                self.settings_rx = None;
+            }
+        }
+    }
+
     fn drain_messages(&mut self) {
         if let Some(rx) = &self.messages_rx {
             if let Ok(msgs) = rx.try_recv() {
@@ -444,6 +470,52 @@ impl App {
             ui.label(format!("model: {}", self.model));
             ui.label(format!("sessions: {}", self.conversations.len()));
             ui.label(format!("providers: {}", self.providers.len()));
+            ui.separator();
+            ui.label("stored settings");
+            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                for (k, v) in &self.settings {
+                    ui.label(format!("{k} = {v}"));
+                }
+                if self.settings.is_empty() {
+                    ui.label("(none)");
+                }
+            });
+            ui.separator();
+            ui.label("save a setting");
+            ui.horizontal(|ui| {
+                ui.label("key");
+                ui.text_edit_singleline(&mut self.setting_key);
+            });
+            ui.horizontal(|ui| {
+                ui.label("value");
+                ui.text_edit_singleline(&mut self.setting_value);
+            });
+            if ui.button("Save").clicked()
+                && !self.setting_key.trim().is_empty()
+                && self.settings_rx.is_none()
+            {
+                let key = self.setting_key.trim().to_string();
+                let value = self.setting_value.clone();
+                let db_path = self.db_path.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.settings_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let res = (|| -> Result<(), String> {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| e.to_string())?;
+                        rt.block_on(async {
+                            let store = Store::open(db_path.as_ref().unwrap())
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            store.set_setting(&key, &value).await.map_err(|e| e.to_string())
+                        })
+                    })();
+                    let _ = tx.send(res);
+                });
+                self.status = "Saving...".to_string();
+            }
             ui.label(&self.status);
         });
     }
@@ -480,6 +552,9 @@ pub async fn load(db_path: PathBuf) -> App {
         }
         if let Ok(providers) = store.list_providers().await {
             app.providers = providers;
+        }
+        if let Ok(settings) = store.list_settings().await {
+            app.settings = settings;
         }
     }
     app
