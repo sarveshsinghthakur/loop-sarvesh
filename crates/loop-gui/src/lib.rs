@@ -62,6 +62,7 @@ pub struct App {
     pub rename_rx: Option<Receiver<Result<(), String>>>,
     pub delete_rx: Option<Receiver<Result<(), String>>>,
     pub history_filter: String,
+    pub message_filter: String,
     pub db_path: Option<PathBuf>,
     pub connected: bool,
     pub sending: bool,
@@ -598,6 +599,8 @@ impl App {
                     self.status = "Resumed conversation in chat.".to_string();
                 }
             }
+            ui.text_edit_singleline(&mut self.message_filter);
+            let filter = self.message_filter.to_ascii_lowercase();
             if self.loading_messages {
                 ui.label("Loading...");
             } else if self.conversation_messages.is_empty() {
@@ -605,6 +608,12 @@ impl App {
             } else {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (who, text) in &self.conversation_messages {
+                        if !filter.is_empty()
+                            && !text.to_ascii_lowercase().contains(&filter)
+                            && !who.to_ascii_lowercase().contains(&filter)
+                        {
+                            continue;
+                        }
                         ui.label(format!("{who}> {text}"));
                     }
                 });
