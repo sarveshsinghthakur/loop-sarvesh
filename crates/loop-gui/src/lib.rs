@@ -293,7 +293,17 @@ impl App {
                 }
                 self.status = "New session started.".to_string();
             }
-            "history" | "scan" | "run" | "export" => {
+            "settings" => {
+                self.tab = Tab::Settings;
+                self.lines
+                    .push(("note".to_string(), "Opened the Settings tab.".to_string()));
+            }
+            "history" => {
+                self.tab = Tab::History;
+                self.lines
+                    .push(("note".to_string(), "Opened the History tab.".to_string()));
+            }
+            "scan" | "run" | "export" => {
                 self.lines.push((
                     "note".to_string(),
                     format!(

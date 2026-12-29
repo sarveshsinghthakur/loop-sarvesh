@@ -259,6 +259,12 @@ impl App {
                     text: "Tools stay inside the workspace root; sensitive tools ask first.".into(),
                 });
             }
+            "settings" => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: "/settings needs the terminal. Run it with `loop-rs chat`.".into(),
+                });
+            }
             "exit" => {
                 self.quit = true;
             }
