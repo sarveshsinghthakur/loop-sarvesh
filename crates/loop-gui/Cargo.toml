@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 loop-core = { path = "../loop-core" }
 loop-storage = { path = "../loop-storage" }
+loop-security = { path = "../loop-security" }
 loop-providers = { path = "../loop-providers" }
 loop-agent = { path = "../loop-agent" }
 loop-tui = { path = "../loop-tui" }

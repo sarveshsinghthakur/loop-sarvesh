@@ -51,6 +51,8 @@ pub struct App {
     pub settings_rx: Option<Receiver<Result<(), String>>>,
     pub setting_key: String,
     pub setting_value: String,
+    pub engines: Vec<String>,
+    pub missing_engines: Vec<String>,
     pub db_path: Option<PathBuf>,
     pub connected: bool,
     pub sending: bool,
@@ -481,6 +483,16 @@ impl App {
             ui.label(format!("sessions: {}", self.conversations.len()));
             ui.label(format!("providers: {}", self.providers.len()));
             ui.separator();
+            ui.label("engines");
+            if self.engines.is_empty() {
+                ui.label("none");
+            } else {
+                ui.label(self.engines.join(", "));
+            }
+            for line in &self.missing_engines {
+                ui.label(format!("not run: {line}"));
+            }
+            ui.separator();
             ui.label("stored settings");
             egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
                 for (k, v) in &self.settings {
@@ -566,6 +578,11 @@ pub async fn load(db_path: PathBuf) -> App {
         if let Ok(settings) = store.list_settings().await {
             app.settings = settings;
         }
+        app.engines = loop_security::detected_engines()
+            .iter()
+            .map(|e| e.name().to_string())
+            .collect();
+        app.missing_engines = loop_security::engine::missing_engines();
     }
     app
 }
