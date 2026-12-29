@@ -1,6 +1,6 @@
 use loop_agent::Chat;
 use loop_core::LoopPaths;
-use loop_gui::Update;
+use loop_gui::{Command, Update};
 
 #[tokio::main]
 async fn main() -> eframe::Result<()> {
@@ -25,7 +25,7 @@ async fn main() -> eframe::Result<()> {
             },
             "You are LOOP, a careful coding assistant. Answer briefly.",
         );
-        let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<String>();
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<Command>();
         let (update_tx, update_rx) = std::sync::mpsc::channel::<Update>();
         std::thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -39,25 +39,37 @@ async fn main() -> eframe::Result<()> {
                 }
             };
             runtime.block_on(async move {
-                while let Ok(prompt) = prompt_rx.recv() {
-                    let answer = chat
-                        .send(&prompt, |token| {
-                            let _ = update_tx.send(Update::Token(token.to_string()));
-                        })
-                        .await;
-                    match answer {
-                        Ok(_) => {
-                            let _ = update_tx.send(Update::Done);
+                while let Ok(cmd) = command_rx.recv() {
+                    match cmd {
+                        Command::Prompt(prompt) => {
+                            let answer = chat
+                                .send(&prompt, |token| {
+                                    let _ = update_tx.send(Update::Token(token.to_string()));
+                                })
+                                .await;
+                            match answer {
+                                Ok(_) => {
+                                    let _ = update_tx.send(Update::Done);
+                                }
+                                Err(e) => {
+                                    let _ = update_tx.send(Update::Failed(e.to_string()));
+                                }
+                            }
                         }
-                        Err(e) => {
-                            let _ = update_tx.send(Update::Failed(e.to_string()));
+                        Command::SetModel(name) => {
+                            chat.set_model(&name);
+                            let _ = update_tx.send(Update::Note(format!("model  {name}")));
+                        }
+                        Command::ClearHistory => {
+                            chat.clear_history();
+                            let _ = update_tx.send(Update::Note("history cleared".to_string()));
                         }
                     }
                 }
             });
         });
         app.model = model;
-        app.attach_bridge(prompt_tx, update_rx);
+        app.attach_bridge(command_tx, update_rx);
     } else {
         app.status = "No model is connected. Use `loop-rs chat` to talk to one.".to_string();
     }

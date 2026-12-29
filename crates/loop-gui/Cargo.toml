@@ -9,6 +9,7 @@ loop-core = { path = "../loop-core" }
 loop-storage = { path = "../loop-storage" }
 loop-providers = { path = "../loop-providers" }
 loop-agent = { path = "../loop-agent" }
+loop-tui = { path = "../loop-tui" }
 eframe = "0.38"
 egui = "0.38"
 tokio = { workspace = true }

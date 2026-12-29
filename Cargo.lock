@@ -2461,6 +2461,7 @@ dependencies = [
  "loop-core",
  "loop-providers",
  "loop-storage",
+ "loop-tui",
  "serde_json",
  "tokio",
 ]

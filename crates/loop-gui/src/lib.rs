@@ -3,6 +3,7 @@
 use eframe::egui;
 use loop_providers::{Client, ProviderConfig};
 use loop_storage::{ProviderRow, Store};
+use loop_tui::commands;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 
@@ -20,6 +21,15 @@ pub enum Update {
     Token(String),
     Done,
     Failed(String),
+    Note(String),
+}
+
+/// A message sent from the screen to the worker thread.
+#[derive(Clone, Debug)]
+pub enum Command {
+    Prompt(String),
+    SetModel(String),
+    ClearHistory,
 }
 
 #[derive(Default)]
@@ -37,13 +47,15 @@ pub struct App {
     pub connected: bool,
     pub sending: bool,
     pub answer: String,
-    pub prompt_tx: Option<Sender<String>>,
+    pub command_tx: Option<Sender<Command>>,
     pub update_rx: Option<Receiver<Update>>,
+    pub palette_index: usize,
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_updates();
+        self.handle_palette_keys(ui);
 
         egui::Panel::top("header").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -89,6 +101,14 @@ impl App {
                     ui.label(format!("{who}> {text}"));
                 }
             });
+            if self.palette_open() {
+                ui.separator();
+                ui.label("commands");
+                for (i, cmd) in self.palette_hits().iter().enumerate() {
+                    let mark = if i == self.palette_index { ">" } else { " " };
+                    ui.label(format!("{mark} {}  {}", cmd.signature(), cmd.description));
+                }
+            }
         });
 
         egui::Panel::bottom("input").show(ui, |ui| {
@@ -103,16 +123,49 @@ impl App {
         });
     }
 
+    fn handle_palette_keys(&mut self, ui: &mut egui::Ui) {
+        if !self.palette_open() {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+            if let Some(cmd) = self.palette_selected() {
+                self.input = format!("/{} ", cmd.name);
+                self.palette_index = 0;
+            }
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            self.palette_index = self.palette_index.saturating_sub(1);
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            let hits = self.palette_hits().len();
+            if hits > 0 {
+                self.palette_index = (self.palette_index + 1).min(hits - 1);
+            }
+        }
+    }
+
     fn submit(&mut self) {
         let text = self.input.trim().to_string();
         if text.is_empty() || self.sending {
             return;
         }
-        let Some(tx) = &self.prompt_tx else {
+        if self.palette_open() {
+            // Complete the command instead of sending it.
+            if let Some(cmd) = self.palette_selected() {
+                self.input = format!("/{} ", cmd.name);
+                self.status = format!("{} — {}", cmd.signature(), cmd.description);
+            }
+            return;
+        }
+        if text.starts_with('/') {
+            self.run_slash(&text);
+            return;
+        }
+        let Some(tx) = &self.command_tx else {
             self.status = "No model is connected. Use `loop-rs chat` to talk to one.".to_string();
             return;
         };
-        if tx.send(text.clone()).is_err() {
+        if tx.send(Command::Prompt(text.clone())).is_err() {
             self.status = "The model worker is not there anymore.".to_string();
             return;
         }
@@ -124,8 +177,101 @@ impl App {
         self.status = "Waiting for the model...".to_string();
     }
 
+    fn run_slash(&mut self, line: &str) {
+        let Some((cmd, args)) = commands::parse(line) else {
+            let head = line.split_whitespace().next().unwrap_or(line);
+            self.lines
+                .push(("note".to_string(), format!("Unknown command {head}.")));
+            self.input.clear();
+            return;
+        };
+        if cmd.state == commands::State::NotPorted {
+            self.lines.push((
+                "note".to_string(),
+                format!("/{} is not ported to the GUI yet. It works in the Python app.", cmd.name),
+            ));
+            self.input.clear();
+            return;
+        }
+        self.input.clear();
+        match cmd.name {
+            "help" => {
+                let names: Vec<String> = commands::COMMANDS
+                    .iter()
+                    .filter(|c| c.state == commands::State::Ready)
+                    .map(|c| format!("/{}", c.name))
+                    .collect();
+                self.lines
+                    .push(("note".to_string(), format!("ready: {}", names.join("  "))));
+            }
+            "model" => {
+                if args.is_empty() {
+                    self.lines
+                        .push(("note".to_string(), format!("model  {}", self.model)));
+                } else {
+                    if let Some(tx) = &self.command_tx {
+                        if tx.send(Command::SetModel(args.clone())).is_ok() {
+                            self.sending = true;
+                            self.status = "Switching model...".to_string();
+                        } else {
+                            self.lines
+                                .push(("note".to_string(), "The model worker is gone.".to_string()));
+                        }
+                    } else {
+                        self.model = args.clone();
+                        self.lines
+                            .push(("note".to_string(), format!("model  {args}")));
+                    }
+                }
+            }
+            "clear" => {
+                self.lines.clear();
+                self.lines
+                    .push(("note".to_string(), "screen cleared".to_string()));
+            }
+            "exit" => {
+                self.lines
+                    .push(("note".to_string(), "Close the window to quit.".to_string()));
+            }
+            "status" => {
+                self.lines.push((
+                    "note".to_string(),
+                    format!("model  {}  turns  {}", self.model, self.lines.len()),
+                ));
+            }
+            "new" | "history" | "scan" | "run" | "export" => {
+                self.lines.push((
+                    "note".to_string(),
+                    format!(
+                        "/{} needs the terminal. Run it with `loop-rs chat`.",
+                        cmd.name
+                    ),
+                ));
+            }
+            other => {
+                self.lines
+                    .push(("note".to_string(), format!("/{other} is not handled in the GUI yet.")));
+            }
+        }
+    }
+
+    fn palette_open(&self) -> bool {
+        self.input.starts_with('/')
+    }
+
+    fn palette_hits(&self) -> Vec<&'static commands::Command> {
+        if !self.palette_open() {
+            return Vec::new();
+        }
+        let query = self.input.trim_start_matches('/').split_whitespace().next().unwrap_or("");
+        commands::filter(query)
+    }
+
+    fn palette_selected(&self) -> Option<&'static commands::Command> {
+        self.palette_hits().get(self.palette_index).copied()
+    }
+
     fn drain_updates(&mut self) {
-        // Collect first to avoid borrow issues.
         let mut updates = Vec::new();
         if let Some(rx) = &self.update_rx {
             while let Ok(u) = rx.try_recv() {
@@ -168,6 +314,11 @@ impl App {
                 self.lines
                     .push(("note".to_string(), format!("error: {reason}")));
                 self.status = "The ask failed.".to_string();
+            }
+            Update::Note(text) => {
+                self.sending = false;
+                self.lines.push(("note".to_string(), text));
+                self.status = "Ready. Enter sends to the model.".to_string();
             }
         }
     }
@@ -214,8 +365,8 @@ impl App {
         });
     }
 
-    pub fn attach_bridge(&mut self, prompts: Sender<String>, updates: Receiver<Update>) {
-        self.prompt_tx = Some(prompts);
+    pub fn attach_bridge(&mut self, commands: Sender<Command>, updates: Receiver<Update>) {
+        self.command_tx = Some(commands);
         self.update_rx = Some(updates);
         self.connected = true;
         self.status = "Ready. Enter sends to the model.".to_string();
