@@ -1,0 +1,9 @@
+[package]
+name = "loop-verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+loop-core.workspace = true
+sha2 = "0.10"

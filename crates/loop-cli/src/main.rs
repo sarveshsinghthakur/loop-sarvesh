@@ -36,6 +36,20 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Check acceptance criteria against real files.
+    Verify {
+        /// A JSON list of criteria.
+        criteria: PathBuf,
+        /// Workspace root. Defaults to the current folder.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// A name for the report.
+        #[arg(long)]
+        task: Option<String>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Open the chat screen in the terminal.
     Ui,
     /// List the slash commands of the chat screen.
@@ -263,6 +277,12 @@ async fn main() -> Result<()> {
     let db_path = cli.db.unwrap_or_else(|| paths.database());
 
     match cli.command.unwrap_or(Command::Doctor) {
+        Command::Verify {
+            criteria,
+            root,
+            task,
+            json,
+        } => verify(&criteria, root, task, json)?,
         Command::Ui => ui(&db_path).await?,
         Command::Commands { query } => list_commands(&query.join(" ")),
         Command::Doctor => doctor(&paths, &db_path).await?,
@@ -818,6 +838,50 @@ fn write_transcript(path: &Path, transcript: &[(String, String)]) -> Result<()> 
         text.push_str("(no turns yet)\n");
     }
     std::fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+/// Check the criteria in a JSON file and print the report.
+fn verify(criteria: &Path, root: Option<PathBuf>, task: Option<String>, json: bool) -> Result<()> {
+    let text = std::fs::read_to_string(criteria)
+        .with_context(|| format!("read {}", criteria.display()))?;
+    let list: Vec<loop_core::AcceptanceCriterion> = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not a JSON list of criteria", criteria.display()))?;
+    let root = match root {
+        Some(root) => root,
+        None => std::env::current_dir()?,
+    };
+    let root = root.canonicalize().unwrap_or(root);
+    let name = task.unwrap_or_else(|| "task".to_string());
+    let report = loop_verifier::report(&name, 1, &root, list);
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+        );
+    } else {
+        println!("root     {}", root.display());
+        println!("status   {:?}", report.status);
+        for item in &report.criteria {
+            println!("\n[{:<7}] {}", item.status.as_str(), item.requirement);
+            println!("  method  {}", item.method);
+            if let Some(actual) = &item.actual {
+                println!("  actual  {actual}");
+            }
+        }
+        println!("\nA criterion passes only with evidence from a real check.");
+    }
+
+    let code = match report.status {
+        loop_core::VerificationStatus::Passed => 0,
+        loop_core::VerificationStatus::Failed => 2,
+        _ => 3,
+    };
+    if code != 0 {
+        std::process::exit(code);
+    }
     Ok(())
 }
 

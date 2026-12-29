@@ -8,6 +8,7 @@ members = [
     "crates/loop-tools",
     "crates/loop-download",
     "crates/loop-security",
+    "crates/loop-verifier",
     "crates/loop-tui",
     "crates/loop-cli",
 ]
@@ -48,6 +49,7 @@ loop-agent = { path = "crates/loop-agent" }
 loop-tools = { path = "crates/loop-tools" }
 loop-download = { path = "crates/loop-download" }
 loop-security = { path = "crates/loop-security" }
+loop-verifier = { path = "crates/loop-verifier" }
 loop-tui = { path = "crates/loop-tui" }
 
 [profile.release]

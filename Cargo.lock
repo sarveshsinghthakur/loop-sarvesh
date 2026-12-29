@@ -1049,6 +1049,8 @@ dependencies = [
  "loop-storage",
  "loop-tools",
  "loop-tui",
+ "loop-verifier",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1131,6 +1133,14 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "ratatui",
+]
+
+[[package]]
+name = "loop-verifier"
+version = "0.1.0"
+dependencies = [
+ "loop-core",
+ "sha2",
 ]
 
 [[package]]
