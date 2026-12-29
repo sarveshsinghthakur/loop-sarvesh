@@ -739,6 +739,11 @@ async fn slash(
                 println!("not run   {line}");
             }
         }
+        "permissions" => {
+            println!("Tools stay inside the workspace root.");
+            println!("Sensitive tools ask before they run.");
+            println!("Use --yes to approve every call.");
+        }
         "retry" => {
             let Some((question, _)) = transcript.last().cloned() else {
                 println!("Nothing to retry yet.");

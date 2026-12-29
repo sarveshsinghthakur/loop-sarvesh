@@ -156,7 +156,7 @@ pub const COMMANDS: &[Command] = &[
         "Actions",
         &[],
     ),
-    later("permissions", "", "Show permissions", "Settings", &[]),
+    ready("permissions", "", "Show permissions", "Settings", &[]),
     later(
         "connectors",
         "",
