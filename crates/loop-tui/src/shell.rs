@@ -71,6 +71,8 @@ pub struct App {
     pub show_sidebar: bool,
     /// Compact layout (less spacing).
     pub compact: bool,
+    /// Theme name.
+    pub theme: String,
 }
 
 impl App {
@@ -90,6 +92,7 @@ impl App {
             connected: false,
             show_sidebar: true,
             compact: false,
+            theme: "dark".to_string(),
         }
     }
 
@@ -223,6 +226,18 @@ impl App {
                 self.lines.push(Line {
                     who: "note".into(),
                     text: format!("compact  {}", if self.compact { "on" } else { "off" }),
+                });
+            }
+            "theme" => {
+                let arg = args.trim().to_ascii_lowercase();
+                if arg == "light" || arg == "dark" {
+                    self.theme = arg;
+                } else {
+                    self.theme = if self.theme == "dark" { "light".into() } else { "dark".into() };
+                }
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!("theme  {}", self.theme),
                 });
             }
             "exit" => {
