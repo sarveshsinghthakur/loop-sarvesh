@@ -174,7 +174,7 @@ Key columns already used by `loop-storage`:
 | `loop-tools` | read, write, edit, list, mkdir, copy, move, delete, search, run a program; approval gate | 8 tests; ran `tool` commands by hand |
 | `loop-download` | URL checks, redirect checks, size limit, quarantine, SHA-256 | 12 tests; one real download from example.com |
 | `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV, YARA and Windows Defender engines, JSON report, verdict with exit code, quarantine with a manifest | 26 tests on synthetic files; real scans of a page, a text file and a fake program |
-| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run`, `tool`, `download`, `security` | ran against a mock server and a temp folder |
+| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat` with slash commands, `agent run`, `tool`, `download`, `security`, `commands` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
 
 `loop-rs chat` streams the answer. Add `--save` to keep the chat in the
@@ -190,6 +190,20 @@ delete, search and run a program, inside `--root` (default: the current
 folder). A sensitive tool asks on the terminal before it runs; `--yes`
 approves every call, and `--no-tools` turns the tools off. A refused tool
 comes back to the model as an error, so the model can see that it was stopped.
+
+### Chat commands
+
+The chat screen takes slash commands. `loop-rs commands` lists them with a
+state: `ready` for a command the Rust CLI can run, `later` for one that still
+works only in the Python app. The list has the same 43 names as
+`cli/ui/commands.py`, so nothing is forgotten, and a command that is not ported
+says so instead of doing nothing quietly.
+
+Ready today: `/help`, `/model [name]`, `/new`, `/clear`, `/history [id]`,
+`/status`, `/scan <path>`, `/run <program> [args]`, `/export [path]` and
+`/exit` (also `/quit`). `/run` asks `y/n/a` before it starts a program, and a
+refused run does not end the session. `/export` writes the turns to a Markdown
+file.
 
 `loop-rs tool` gives the same file and shell tools to a human. Every tool
 stays inside `--root` (default: the current folder): a path that leaves it is
@@ -257,11 +271,11 @@ quarantine folder is refused.
 
 ## 7. Next actions
 
-1. Port the remaining CLI commands from `cli/ui/commands.py`.
-4. Add the Ratatui screen shell.
-4. Port screens in this order: chat, history, models, settings, connectors,
+1. Add the Ratatui screen shell.
+2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
-5. Add Loop-Dive as a small always-on-top window.
+3. Port the commands that are still `later`, as their backends arrive.
+4. Add Loop-Dive as a small always-on-top window.
 
 The Python backend stays the running product until the Rust CLI and GUI pass
 parity tests. Decommissioning is the last step, not the first.

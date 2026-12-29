@@ -10,6 +10,9 @@
 //!   loop-rs tool run cargo -- test --workspace
 //!   loop-rs download https://example.com/
 //!   loop-rs security scan-url https://example.com/
+//!   loop-rs commands
+
+mod commands;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -19,7 +22,6 @@ use loop_providers::{Client, ProviderConfig};
 use loop_storage::{ProviderRow, Store};
 use std::io::{stdout, Write};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -35,6 +37,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// List the slash commands of the chat screen.
+    Commands {
+        /// Show only the commands that match this text.
+        query: Vec<String>,
+    },
     /// Show version, data folder and database state.
     Doctor,
     /// List recent conversations.
@@ -255,6 +262,7 @@ async fn main() -> Result<()> {
     let db_path = cli.db.unwrap_or_else(|| paths.database());
 
     match cli.command.unwrap_or(Command::Doctor) {
+        Command::Commands { query } => list_commands(&query.join(" ")),
         Command::Doctor => doctor(&paths, &db_path).await?,
         Command::History { limit } => history(&db_path, limit).await?,
         Command::Models => models(&db_path).await?,
@@ -462,13 +470,8 @@ async fn chat(db_path: &Path, options: ChatOptions) -> Result<()> {
             }
         }
     } else {
-        repl(
-            &mut chat,
-            store.as_ref(),
-            conversation_id.as_deref(),
-            &model,
-        )
-        .await?;
+        repl(&mut chat, store.as_ref(), conversation_id, &model).await?;
+        return Ok(());
     }
 
     if let Some(id) = conversation_id {
@@ -482,41 +485,354 @@ async fn chat(db_path: &Path, options: ChatOptions) -> Result<()> {
 async fn repl(
     chat: &mut Chat,
     store: Option<&Store>,
-    conversation_id: Option<&str>,
+    mut conversation_id: Option<String>,
     model: &str,
 ) -> Result<()> {
-    println!("Type a message. Press Ctrl+D or type /quit to stop.");
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    println!("Type a message. Type /help for commands, /exit to stop.");
+    let mut transcript: Vec<(String, String)> = Vec::new();
+    let mut model = model.to_string();
     loop {
         print!("\nyou> ");
         stdout().flush()?;
-        let Some(line) = lines.next_line().await? else {
+        // One line at a time, with no read-ahead, so a tool approval can read
+        // the next line from the same terminal.
+        let Some(line) = read_line().await else {
             break;
         };
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
         }
-        if line == "/quit" || line == "/exit" {
-            break;
+        if line.starts_with('/') {
+            let state = slash(
+                chat,
+                store,
+                &mut conversation_id,
+                &mut model,
+                &mut transcript,
+                &line,
+            )
+            .await?;
+            if state == Slash::Quit {
+                break;
+            }
+            continue;
         }
-        if let (Some(store), Some(id)) = (store, conversation_id) {
+        if let (Some(store), Some(id)) = (store, conversation_id.as_deref()) {
             store
-                .append_message(id, Role::User, &line, Some(model))
+                .append_message(id, Role::User, &line, Some(&model))
                 .await?;
         }
         match stream_reply(chat, &line).await {
             Ok(answer) => {
-                if let (Some(store), Some(id)) = (store, conversation_id) {
+                if let (Some(store), Some(id)) = (store, conversation_id.as_deref()) {
                     store
-                        .append_message(id, Role::Assistant, &answer, Some(model))
+                        .append_message(id, Role::Assistant, &answer, Some(&model))
                         .await?;
                 }
+                transcript.push((line.clone(), answer));
             }
             Err(e) => println!("\nerror: {e}"),
         }
     }
+    if let (Some(_), Some(id)) = (store, conversation_id.as_deref()) {
+        println!("\n(saved to conversation {id})");
+    }
     Ok(())
+}
+
+/// Read one line from the terminal without buffering the lines after it.
+async fn read_line() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        use std::io::BufRead;
+        let mut line = String::new();
+        match std::io::stdin().lock().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slash {
+    Keep,
+    Quit,
+}
+
+/// Run one slash command from the chat screen.
+async fn slash(
+    chat: &mut Chat,
+    store: Option<&Store>,
+    conversation_id: &mut Option<String>,
+    model: &mut String,
+    transcript: &mut Vec<(String, String)>,
+    line: &str,
+) -> Result<Slash> {
+    use commands::State;
+    let Some((command, args)) = commands::parse(line) else {
+        let head = line.split_whitespace().next().unwrap_or(line);
+        println!("Unknown command {head}. Type /help for the list.");
+        return Ok(Slash::Keep);
+    };
+    if command.state == State::NotPorted {
+        println!(
+            "/{} is not ported to the Rust CLI yet. It works in the Python app.",
+            command.name
+        );
+        return Ok(Slash::Keep);
+    }
+
+    match command.name {
+        "help" => print_help(),
+        "model" => {
+            if args.is_empty() {
+                let shown = chat.model().unwrap_or(model.as_str());
+                println!("model    {shown}");
+                println!("use /model <name> to change it");
+            } else {
+                chat.set_model(&args);
+                println!("model    {args}");
+                *model = args;
+            }
+        }
+        "new" => {
+            chat.clear_history();
+            transcript.clear();
+            *conversation_id = match store {
+                Some(store) => {
+                    let id = store
+                        .create_conversation("Rust chat", "assistant", model, None)
+                        .await?;
+                    println!("A new session starts. Conversation {id}.");
+                    Some(id)
+                }
+                None => {
+                    println!("A new session starts. Nothing is saved (no --save).");
+                    None
+                }
+            };
+        }
+        "clear" => {
+            // The screen only. The model still remembers the turns.
+            println!("\n\n\n\n\n\n\n\n");
+            println!("The screen is clear. The model still has the turns; /new drops them.");
+        }
+        "history" => history_command(chat, store, conversation_id, &args).await?,
+        "status" => status_command(chat, model),
+        "scan" => {
+            if args.is_empty() {
+                println!("Give a file: /scan <path>");
+            } else {
+                scan_summary(Path::new(&args));
+            }
+        }
+        "run" => {
+            if args.is_empty() {
+                println!("Give a program: /run <program> [args]");
+            } else {
+                run_command(&args).await?;
+            }
+        }
+        "export" => {
+            let path = if args.is_empty() {
+                default_export_name()
+            } else {
+                PathBuf::from(&args)
+            };
+            match write_transcript(&path, transcript) {
+                Ok(()) => println!("written  {}", path.display()),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "exit" => return Ok(Slash::Quit),
+        other => println!("/{other} has no handler in the Rust CLI yet."),
+    }
+    Ok(Slash::Keep)
+}
+
+fn print_help() {
+    use commands::State;
+    println!("ready commands");
+    for command in commands::COMMANDS
+        .iter()
+        .filter(|c| c.state == State::Ready)
+    {
+        println!("  {:<22} {}", command.signature(), command.description);
+    }
+    let later: Vec<String> = commands::COMMANDS
+        .iter()
+        .filter(|c| c.state == State::NotPorted)
+        .map(|c| format!("/{}", c.name))
+        .collect();
+    println!("\nnot ported yet (they work in the Python app)");
+    println!("  {}", later.join("  "));
+}
+
+async fn history_command(
+    chat: &mut Chat,
+    store: Option<&Store>,
+    conversation_id: &mut Option<String>,
+    args: &str,
+) -> Result<()> {
+    let Some(store) = store else {
+        println!("Messages are not saved in this chat. Start with --save or --conversation <id>.");
+        return Ok(());
+    };
+    if args.is_empty() {
+        for chat_row in store.list_conversations(10).await? {
+            let title = chat_row.title.unwrap_or_else(|| "(untitled)".into());
+            println!("{:<32}  {}", chat_row.id, title);
+        }
+        println!("\nUse /history <id> to resume one.");
+        return Ok(());
+    }
+    let messages = store.list_messages(args).await?;
+    if messages.is_empty() {
+        println!("Conversation {args} has no messages, or does not exist.");
+        return Ok(());
+    }
+    chat.clear_history();
+    for message in &messages {
+        chat.seed(message.role, message.content.clone());
+    }
+    *conversation_id = Some(args.to_string());
+    println!("Resumed {args} with {} message(s).", messages.len());
+    Ok(())
+}
+
+fn status_command(chat: &Chat, model: &str) {
+    let shown = chat.model().unwrap_or(model);
+    println!("model    {shown}");
+    println!("turns    {}", chat.history().len());
+    let engines = loop_security::detected_engines();
+    if engines.is_empty() {
+        println!("engines  none");
+    } else {
+        let names: Vec<&str> = engines.iter().map(|e| e.name()).collect();
+        println!("engines  {}", names.join(", "));
+    }
+    for line in loop_security::engine::missing_engines() {
+        println!("not run  {line}");
+    }
+}
+
+fn scan_summary(path: &Path) {
+    let report = match loop_security::scan_file_auto(path) {
+        Ok(report) => report,
+        Err(e) => {
+            println!("error: {e}");
+            return;
+        }
+    };
+    println!("file     {}", report.name);
+    println!("sha256   {}", report.sha256);
+    println!("kind     {}", report.kind_name);
+    println!("verdict  {}", report.verdict.as_str());
+    for finding in &report.findings {
+        println!("  [{:<8}] {}", finding.severity.as_str(), finding.title);
+    }
+    if report.engines.is_empty() {
+        println!("engines  none ran, so this is not a clean result");
+    } else {
+        println!("engines  {}", report.engines.join(", "));
+    }
+}
+
+/// Split a command line into a program and its arguments, with quotes.
+fn split_command(line: &str) -> (String, Vec<String>) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => current.push(c),
+            (None, '"') | (None, '\'') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            (None, c) => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    if parts.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let program = parts.remove(0);
+    (program, parts)
+}
+
+async fn run_command(line: &str) -> Result<()> {
+    let (program, args) = split_command(line);
+    if program.is_empty() {
+        println!("Give a program: /run <program> [args]");
+        return Ok(());
+    }
+    println!("run      {program} {}", args.join(" "));
+    // The human at the terminal approves each program, like the agent does.
+    let tools = loop_tools::Tools::new(
+        std::env::current_dir()?,
+        loop_tools::permissions::Policy::new(Box::new(TerminalApprover)),
+    );
+    let spec = loop_tools::shell::CommandSpec::new(program, args);
+    let result = match tools.shell().run(&spec).await {
+        Ok(result) => result,
+        Err(e) => {
+            println!("error: {e}");
+            return Ok(());
+        }
+    };
+    println!("\n{}", result.summary);
+    if !result.output.is_empty() {
+        println!("\n{}", result.output);
+    }
+    if result.truncated {
+        println!("\n(output was cut)");
+    }
+    Ok(())
+}
+
+fn default_export_name() -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    PathBuf::from(format!("loop-transcript-{secs}.md"))
+}
+
+fn write_transcript(path: &Path, transcript: &[(String, String)]) -> Result<()> {
+    let mut text = String::from("# LOOP chat\n\n");
+    for (question, answer) in transcript {
+        text.push_str(&format!("**you:** {question}\n\n**loop:** {answer}\n\n"));
+    }
+    if transcript.is_empty() {
+        text.push_str("(no turns yet)\n");
+    }
+    std::fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+fn list_commands(query: &str) {
+    for command in commands::filter(query) {
+        let state = match command.state {
+            commands::State::Ready => "ready",
+            commands::State::NotPorted => "later",
+        };
+        println!(
+            "{:<8} {:<24} {:<14} {}",
+            state,
+            command.signature(),
+            command.group,
+            command.description
+        );
+    }
 }
 
 async fn stream_reply(chat: &mut Chat, prompt: &str) -> Result<String> {

@@ -349,6 +349,26 @@ impl Chat {
         &self.messages
     }
 
+    /// The model this chat asks for, when one was given.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// Use another model for the next turns.
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        let model = model.into();
+        self.model = if model.trim().is_empty() {
+            None
+        } else {
+            Some(model)
+        };
+    }
+
+    /// Drop the turns, and keep the system prompt.
+    pub fn clear_history(&mut self) {
+        self.messages.retain(|m| m.role == loop_core::Role::System);
+    }
+
     pub fn seed(&mut self, role: loop_core::Role, content: impl Into<String>) {
         self.messages.push(ChatMessage::new(role, content));
     }
