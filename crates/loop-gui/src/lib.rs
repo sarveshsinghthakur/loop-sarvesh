@@ -43,6 +43,10 @@ pub struct App {
     pub input: String,
     pub model: String,
     pub status: String,
+    pub selected_conversation: Option<String>,
+    pub conversation_messages: Vec<(String, String)>,
+    pub messages_rx: Option<Receiver<Vec<(String, String)>>>,
+    pub loading_messages: bool,
     pub db_path: Option<PathBuf>,
     pub connected: bool,
     pub sending: bool,
@@ -55,6 +59,7 @@ pub struct App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_updates();
+        self.drain_messages();
         self.handle_palette_keys(ui);
 
         egui::Panel::top("header").show(ui, |ui| {
@@ -283,6 +288,42 @@ impl App {
         }
     }
 
+    fn drain_messages(&mut self) {
+        if let Some(rx) = &self.messages_rx {
+            if let Ok(msgs) = rx.try_recv() {
+                self.conversation_messages = msgs;
+                self.loading_messages = false;
+                self.messages_rx = None;
+            }
+        }
+    }
+
+    fn load_conversation_messages(&mut self, id: String) {
+        self.selected_conversation = Some(id.clone());
+        self.conversation_messages.clear();
+        self.loading_messages = true;
+        let db_path = self.db_path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.messages_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Vec<(String, String)>, String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(async {
+                    let store = Store::open(db_path.as_ref().unwrap()).await.map_err(|e| e.to_string())?;
+                    let msgs = store.list_messages(&id).await.map_err(|e| e.to_string())?;
+                    Ok(msgs
+                        .into_iter()
+                        .map(|m| (m.role.as_str().to_string(), m.content))
+                        .collect())
+                })
+            })();
+            let _ = tx.send(result.unwrap_or_default());
+        });
+    }
+
     fn apply(&mut self, update: Update) {
         match update {
             Update::Token(text) => {
@@ -324,13 +365,35 @@ impl App {
     }
 
     fn draw_history(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default_margins().show(ui, |ui| {
-            ui.heading("History");
+        egui::Panel::left("history_list").show(ui, |ui| {
+            ui.heading("Sessions");
+            let mut clicked = None;
             for (id, title) in &self.conversations {
-                ui.label(format!("{id}  {title}"));
+                let selected = self.selected_conversation.as_deref() == Some(id.as_str());
+                if ui.selectable_label(selected, title).clicked() {
+                    clicked = Some(id.clone());
+                }
+            }
+            if let Some(id) = clicked {
+                self.load_conversation_messages(id);
             }
             if self.conversations.is_empty() {
                 ui.label("No conversations.");
+            }
+        });
+
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.heading("Messages");
+            if self.loading_messages {
+                ui.label("Loading...");
+            } else if self.conversation_messages.is_empty() {
+                ui.label("Select a session to read its messages.");
+            } else {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (who, text) in &self.conversation_messages {
+                        ui.label(format!("{who}> {text}"));
+                    }
+                });
             }
         });
     }
@@ -338,14 +401,32 @@ impl App {
     fn draw_models(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default_margins().show(ui, |ui| {
             ui.heading("Models");
+            ui.label("Click a provider to make it the active model.");
+            let mut chosen: Option<String> = None;
             for p in &self.providers {
-                ui.label(format!(
+                let model = p.default_model.clone().unwrap_or_else(|| "-".to_string());
+                let label = format!(
                     "{}  {}  {}  {}",
                     if p.enabled { "on" } else { "off" },
                     p.name,
                     p.kind,
-                    p.default_model.clone().unwrap_or_else(|| "-".to_string())
-                ));
+                    model
+                );
+                if ui.selectable_label(false, label).clicked() {
+                    chosen = p.default_model.clone();
+                }
+            }
+            if let Some(m) = chosen {
+                if !m.is_empty() {
+                    if let Some(tx) = &self.command_tx {
+                        let _ = tx.send(Command::SetModel(m.clone()));
+                        self.sending = true;
+                        self.status = "Switching model...".to_string();
+                    } else {
+                        self.model = m.clone();
+                        self.status = format!("model  {m}");
+                    }
+                }
             }
             if self.providers.is_empty() {
                 ui.label("No providers.");
@@ -361,6 +442,8 @@ impl App {
                 self.db_path.clone().unwrap_or_default().display()
             ));
             ui.label(format!("model: {}", self.model));
+            ui.label(format!("sessions: {}", self.conversations.len()));
+            ui.label(format!("providers: {}", self.providers.len()));
             ui.label(&self.status);
         });
     }
