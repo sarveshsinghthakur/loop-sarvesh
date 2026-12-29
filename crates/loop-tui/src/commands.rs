@@ -179,7 +179,7 @@ pub const COMMANDS: &[Command] = &[
     later("sidebar", "[on|off]", "Show the sidebar", "Settings", &[]),
     later("theme", "[dark|light]", "Switch the theme", "Settings", &[]),
     later("compact", "", "Toggle the compact layout", "Settings", &[]),
-    later(
+    ready(
         "settings",
         "",
         "Show and edit settings",

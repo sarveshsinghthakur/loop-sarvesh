@@ -673,6 +673,47 @@ async fn slash(
                 Err(e) => println!("error: {e}"),
             }
         }
+        "settings" => {
+            let parts: Vec<&str> = args.split_whitespace().collect();
+            let paths = LoopPaths::discover();
+            if parts.is_empty() {
+                // Read settings.
+                let store = Store::open(&paths.database()).await.ok();
+                if let Some(store) = store {
+                    let rows = store.list_settings().await.unwrap_or_default();
+                    if rows.is_empty() {
+                        println!("No settings stored.");
+                    } else {
+                        for (k, v) in rows {
+                            println!("{k} = {v}");
+                        }
+                    }
+                } else {
+                    println!("Could not open the database.");
+                }
+            } else if parts.len() == 1 {
+                let store = Store::open(&paths.database()).await.ok();
+                if let Some(store) = store {
+                    match store.get_setting(parts[0]).await {
+                        Ok(Some(v)) => println!("{} = {}", parts[0], v),
+                        Ok(None) => println!("{} is not set", parts[0]),
+                        Err(e) => println!("error: {e}"),
+                    }
+                }
+            } else {
+                let key = parts[0];
+                let value = parts[1..].join(" ");
+                let store = Store::open_rw(&paths.database()).await.ok();
+                if let Some(store) = store {
+                    match store.set_setting(key, &value).await {
+                        Ok(()) => println!("{key} = {value}"),
+                        Err(e) => println!("error: {e}"),
+                    }
+                } else {
+                    println!("Could not open the database for writing.");
+                }
+            }
+        }
         "doctor" => {
             let paths = LoopPaths::discover();
             println!("loop-rs {}", env!("CARGO_PKG_VERSION"));
