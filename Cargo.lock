@@ -898,6 +898,8 @@ version = "0.1.0"
 dependencies = [
  "loop-core",
  "loop-providers",
+ "loop-tools",
+ "serde_json",
  "tokio",
  "tracing",
 ]

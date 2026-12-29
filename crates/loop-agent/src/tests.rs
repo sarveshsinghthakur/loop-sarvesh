@@ -159,3 +159,81 @@ async fn refuses_an_empty_task() {
         .to_string();
     assert!(error.contains("task is empty"), "{error}");
 }
+
+fn tool_call_reply(call_id: &str, name: &str, args: serde_json::Value) -> Reply {
+    let payload = serde_json::json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": call_id,
+                    "function": { "name": name, "arguments": args.to_string() },
+                }]
+            },
+            "finish_reason": "tool_calls",
+        }]
+    });
+    Reply {
+        body: format!("data: {payload}\n\ndata: [DONE]\n\n"),
+        sse: true,
+    }
+}
+
+#[tokio::test]
+async fn the_worker_can_call_a_tool_and_read_the_result() {
+    let dir = std::env::temp_dir().join(format!("loop-agent-tool-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+
+    let (base, server) = serve(vec![
+        tool_call_reply("call_1", "list_dir", serde_json::json!({ "path": "." })),
+        stream_answer("I listed the folder."),
+        chat_answer("DONE"),
+    ])
+    .await;
+
+    let report = engine(&base)
+        .with_tools(loop_tools::Tools::unguarded(dir.clone()))
+        .run("list the folder", |_| {}, |_| {})
+        .await
+        .unwrap();
+
+    assert!(report.is_done(), "{report:?}");
+    assert_eq!(report.log[0].tools, vec!["list_dir".to_string()]);
+    let seen = server.await.unwrap();
+    assert_eq!(seen.len(), 3);
+    // The request after the tool call carries the tool result.
+    assert!(seen[1].contains("tool_call_id"));
+    assert!(seen[1].contains("notes.txt"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_denied_tool_comes_back_as_an_error() {
+    let dir = std::env::temp_dir().join(format!("loop-agent-deny-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (base, server) = serve(vec![
+        tool_call_reply(
+            "call_1",
+            "write_file",
+            serde_json::json!({ "path": "a.txt", "content": "x" }),
+        ),
+        stream_answer("I could not write the file."),
+        chat_answer("DONE"),
+    ])
+    .await;
+
+    let report = engine(&base)
+        // The default policy denies every sensitive tool.
+        .with_tools(loop_tools::Tools::guarded(dir.clone()))
+        .run("write a file", |_| {}, |_| {})
+        .await
+        .unwrap();
+
+    assert!(report.is_done());
+    let seen = server.await.unwrap();
+    assert!(seen[1].contains("approval denied"), "{}", seen[1]);
+    assert!(!dir.join("a.txt").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

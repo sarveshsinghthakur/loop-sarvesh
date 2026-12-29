@@ -52,6 +52,46 @@ pub struct ToolSpec {
     pub input_schema: &'static str,
 }
 
+impl ToolSpec {
+    /// The input as a JSON Schema object, for a model that can call tools.
+    pub fn parameters(&self) -> serde_json::Value {
+        let short: serde_json::Value =
+            serde_json::from_str(self.input_schema).unwrap_or_else(|_| serde_json::json!({}));
+        let mut properties = serde_json::Map::new();
+        let mut required: Vec<serde_json::Value> = Vec::new();
+        if let Some(fields) = short.as_object() {
+            for (name, kind) in fields {
+                let (type_name, optional) = match kind {
+                    serde_json::Value::String(text) => match text.strip_suffix('?') {
+                        Some(base) => (base.to_string(), true),
+                        None => (text.clone(), false),
+                    },
+                    serde_json::Value::Array(items) => {
+                        let inner = items.first().and_then(|v| v.as_str()).unwrap_or("string");
+                        let schema = serde_json::json!({
+                            "type": "array",
+                            "items": { "type": inner },
+                        });
+                        properties.insert(name.clone(), schema);
+                        required.push(serde_json::Value::String(name.clone()));
+                        continue;
+                    }
+                    _ => ("string".to_string(), false),
+                };
+                properties.insert(name.clone(), serde_json::json!({ "type": type_name }));
+                if !optional {
+                    required.push(serde_json::Value::String(name.clone()));
+                }
+            }
+        }
+        serde_json::json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        })
+    }
+}
+
 pub const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         id: "read_file",

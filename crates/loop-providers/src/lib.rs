@@ -25,6 +25,12 @@ use std::time::Duration;
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
+    /// The tool calls an assistant asked for. Empty for most messages.
+    pub tool_calls: Vec<ToolCall>,
+    /// The id of the call that a tool result answers.
+    pub tool_call_id: Option<String>,
+    /// The tool name that a tool result comes from.
+    pub tool_name: Option<String>,
 }
 
 impl ChatMessage {
@@ -32,6 +38,9 @@ impl ChatMessage {
         Self {
             role,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
         }
     }
 
@@ -42,6 +51,34 @@ impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self::new(Role::System, content)
     }
+
+    /// An assistant message that asks for tools.
+    pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        let mut message = Self::new(Role::Assistant, content);
+        message.tool_calls = tool_calls;
+        message
+    }
+
+    /// The answer to one tool call.
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        let mut message = Self::new(Role::Tool, content);
+        message.tool_call_id = Some(tool_call_id.into());
+        message.tool_name = Some(tool_name.into());
+        message
+    }
+}
+
+/// One tool that the model may call.
+#[derive(Debug, Clone)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    /// A JSON Schema object for the arguments.
+    pub parameters: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +87,8 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub temperature: f32,
     pub max_tokens: u32,
+    /// Tools the model may call. Empty means a plain chat.
+    pub tools: Vec<ToolDefinition>,
 }
 
 impl ChatRequest {
@@ -59,6 +98,7 @@ impl ChatRequest {
             messages,
             temperature: 0.7,
             max_tokens: 4096,
+            tools: Vec::new(),
         }
     }
 }
@@ -499,26 +539,36 @@ impl Client {
 
     fn body(&self, request: &ChatRequest, stream: bool) -> Result<Value> {
         valid_model(&request.model, &self.cfg.kind)?;
-        let openai: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| {
-                let role = match m.role {
-                    Role::Tool => "tool",
-                    other => other.as_str(),
-                };
-                serde_json::json!({ "role": role, "content": m.content })
-            })
-            .collect();
+        let openai: Vec<Value> = request.messages.iter().map(openai_message).collect();
 
         Ok(match self.cfg.api_format {
-            ApiFormat::OpenAi => serde_json::json!({
-                "model": request.model,
-                "messages": openai,
-                "temperature": request.temperature,
-                "max_tokens": request.max_tokens,
-                "stream": stream,
-            }),
+            ApiFormat::OpenAi => {
+                let mut body = serde_json::json!({
+                    "model": request.model,
+                    "messages": openai,
+                    "temperature": request.temperature,
+                    "max_tokens": request.max_tokens,
+                    "stream": stream,
+                });
+                if !request.tools.is_empty() {
+                    let tools: Vec<Value> = request
+                        .tools
+                        .iter()
+                        .map(|t| {
+                            serde_json::json!({
+                                "type": "function",
+                                "function": {
+                                    "name": t.name,
+                                    "description": t.description,
+                                    "parameters": t.parameters,
+                                }
+                            })
+                        })
+                        .collect();
+                    body["tools"] = Value::Array(tools);
+                }
+                body
+            }
             ApiFormat::Anthropic => {
                 let system = request
                     .messages
@@ -531,14 +581,7 @@ impl Client {
                     .messages
                     .iter()
                     .filter(|m| m.role != Role::System)
-                    .map(|m| {
-                        let role = if m.role == Role::Assistant {
-                            "assistant"
-                        } else {
-                            "user"
-                        };
-                        serde_json::json!({ "role": role, "content": m.content })
-                    })
+                    .map(anthropic_message)
                     .collect();
                 let mut body = serde_json::json!({
                     "model": request.model,
@@ -550,6 +593,20 @@ impl Client {
                 if !system.is_empty() {
                     body["system"] = Value::String(system);
                 }
+                if !request.tools.is_empty() {
+                    let tools: Vec<Value> = request
+                        .tools
+                        .iter()
+                        .map(|t| {
+                            serde_json::json!({
+                                "name": t.name,
+                                "description": t.description,
+                                "input_schema": t.parameters,
+                            })
+                        })
+                        .collect();
+                    body["tools"] = Value::Array(tools);
+                }
                 body
             }
             ApiFormat::Gemini => {
@@ -557,17 +614,7 @@ impl Client {
                     .messages
                     .iter()
                     .filter(|m| m.role != Role::System)
-                    .map(|m| {
-                        let role = if m.role == Role::Assistant {
-                            "model"
-                        } else {
-                            "user"
-                        };
-                        serde_json::json!({
-                            "role": role,
-                            "parts": [{ "text": m.content }],
-                        })
-                    })
+                    .map(gemini_content)
                     .collect();
                 let system = request
                     .messages
@@ -586,6 +633,20 @@ impl Client {
                 if !system.is_empty() {
                     body["systemInstruction"] =
                         serde_json::json!({ "parts": [{ "text": system }] });
+                }
+                if !request.tools.is_empty() {
+                    let declarations: Vec<Value> = request
+                        .tools
+                        .iter()
+                        .map(|t| {
+                            serde_json::json!({
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.parameters,
+                            })
+                        })
+                        .collect();
+                    body["tools"] = serde_json::json!([{ "functionDeclarations": declarations }]);
                 }
                 body
             }
@@ -770,6 +831,105 @@ fn valid_model(model: &str, kind: &str) -> Result<String> {
         return Err(LoopError::Invalid(format!("{kind}: invalid model id")));
     }
     Ok(clean.to_string())
+}
+
+fn openai_message(message: &ChatMessage) -> Value {
+    let role = match message.role {
+        Role::Tool => "tool",
+        other => other.as_str(),
+    };
+    let mut value = serde_json::json!({ "role": role, "content": message.content });
+    if !message.tool_calls.is_empty() {
+        let calls: Vec<Value> = message
+            .tool_calls
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.id,
+                    "type": "function",
+                    "function": { "name": c.name, "arguments": c.arguments },
+                })
+            })
+            .collect();
+        value["tool_calls"] = Value::Array(calls);
+    }
+    if message.role == Role::Tool {
+        value["tool_call_id"] = Value::String(message.tool_call_id.clone().unwrap_or_default());
+    }
+    value
+}
+
+fn anthropic_message(message: &ChatMessage) -> Value {
+    if message.role == Role::Tool {
+        return serde_json::json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+                "content": message.content,
+            }],
+        });
+    }
+    if message.role == Role::Assistant && !message.tool_calls.is_empty() {
+        let mut blocks: Vec<Value> = Vec::new();
+        if !message.content.is_empty() {
+            blocks.push(serde_json::json!({ "type": "text", "text": message.content }));
+        }
+        for call in &message.tool_calls {
+            let input: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            blocks.push(serde_json::json!({
+                "type": "tool_use",
+                "id": call.id,
+                "name": call.name,
+                "input": if input.is_null() { serde_json::json!({}) } else { input },
+            }));
+        }
+        return serde_json::json!({ "role": "assistant", "content": blocks });
+    }
+    let role = if message.role == Role::Assistant {
+        "assistant"
+    } else {
+        "user"
+    };
+    serde_json::json!({ "role": role, "content": message.content })
+}
+
+fn gemini_content(message: &ChatMessage) -> Value {
+    if message.role == Role::Tool {
+        let response: Value = serde_json::from_str(&message.content)
+            .unwrap_or_else(|_| serde_json::json!({ "result": message.content }));
+        return serde_json::json!({
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "name": message.tool_name.clone().unwrap_or_default(),
+                    "response": if response.is_object() { response } else { serde_json::json!({ "result": response }) },
+                }
+            }],
+        });
+    }
+    if message.role == Role::Assistant && !message.tool_calls.is_empty() {
+        let mut parts: Vec<Value> = Vec::new();
+        if !message.content.is_empty() {
+            parts.push(serde_json::json!({ "text": message.content }));
+        }
+        for call in &message.tool_calls {
+            let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            parts.push(serde_json::json!({
+                "functionCall": {
+                    "name": call.name,
+                    "args": if args.is_null() { serde_json::json!({}) } else { args },
+                }
+            }));
+        }
+        return serde_json::json!({ "role": "model", "parts": parts });
+    }
+    let role = if message.role == Role::Assistant {
+        "model"
+    } else {
+        "user"
+    };
+    serde_json::json!({ "role": role, "parts": [{ "text": message.content }] })
 }
 
 fn merge_tool_calls(target: &mut Vec<ToolCall>, incoming: &[Value]) {

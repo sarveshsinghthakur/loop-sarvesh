@@ -204,6 +204,15 @@ enum AgentAction {
         /// Maximum worker turns.
         #[arg(long, default_value_t = 4)]
         rounds: u32,
+        /// Folder the worker may change. Defaults to the current folder.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Approve sensitive tools without a question. Use with care.
+        #[arg(long)]
+        yes: bool,
+        /// Do not give the worker any tools.
+        #[arg(long)]
+        no_tools: bool,
         #[arg(long)]
         provider: Option<String>,
         #[arg(long)]
@@ -274,6 +283,9 @@ async fn main() -> Result<()> {
             AgentAction::Run {
                 task,
                 rounds,
+                root,
+                yes,
+                no_tools,
                 provider,
                 model,
                 api_key,
@@ -285,6 +297,9 @@ async fn main() -> Result<()> {
                     AgentOptions {
                         task: task.join(" "),
                         rounds,
+                        root,
+                        yes,
+                        no_tools,
                         provider,
                         model,
                         api_key,
@@ -504,11 +519,45 @@ async fn stream_reply(chat: &mut Chat, prompt: &str) -> Result<String> {
 struct AgentOptions {
     task: String,
     rounds: u32,
+    root: Option<PathBuf>,
+    yes: bool,
+    no_tools: bool,
     provider: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
     base_url: Option<String>,
     kind: String,
+}
+
+/// Ask the human on the terminal before a sensitive tool runs.
+struct TerminalApprover;
+
+impl loop_tools::permissions::Approver for TerminalApprover {
+    fn approve(
+        &self,
+        request: &loop_tools::permissions::ApprovalRequest,
+    ) -> loop_tools::permissions::Decision {
+        use std::io::BufRead;
+        if let Some(preview) = &request.preview {
+            println!("\n{preview}");
+        }
+        println!(
+            "\napprove {} ({})? {} — [y]es, [n]o, [a]lways: ",
+            request.tool,
+            request.risk.as_str(),
+            request.detail
+        );
+        let _ = stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() {
+            return loop_tools::permissions::Decision::Deny;
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => loop_tools::permissions::Decision::Allow,
+            "a" | "always" => loop_tools::permissions::Decision::AllowForSession,
+            _ => loop_tools::permissions::Decision::Deny,
+        }
+    }
 }
 
 async fn agent_run(db_path: &Path, options: AgentOptions) -> Result<()> {
@@ -539,12 +588,42 @@ async fn agent_run(db_path: &Path, options: AgentOptions) -> Result<()> {
         worker_model: options.model.clone(),
         ..AgentConfig::default()
     };
-    let engine = Engine::new(client, judge, config);
+    let mut engine = Engine::new(client, judge, config);
+    let root = options
+        .root
+        .clone()
+        .unwrap_or(std::env::current_dir()?)
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
+    if !options.no_tools {
+        let tools = if options.yes {
+            loop_tools::Tools::unguarded(root.clone())
+        } else {
+            loop_tools::Tools::new(
+                root.clone(),
+                loop_tools::permissions::Policy::new(Box::new(TerminalApprover)),
+            )
+        };
+        engine = engine.with_tools(tools);
+    }
 
     println!("task  {}", options.task);
     println!("rounds at most {}", options.rounds);
+    if options.no_tools {
+        println!("tools none");
+    } else {
+        println!("root  {}", root.display());
+        println!(
+            "tools {}",
+            if options.yes {
+                "on, sensitive tools approved"
+            } else {
+                "on, sensitive tools ask first"
+            }
+        );
+    }
     let report = engine
-        .run(
+        .run_with_tools(
             &options.task,
             |token| {
                 print!("{token}");
@@ -556,6 +635,9 @@ async fn agent_run(db_path: &Path, options: AgentOptions) -> Result<()> {
                     loop_agent::Verdict::Continue(note) => format!("CONTINUE: {note}"),
                 };
                 println!("\n[round {}] judge: {verdict}", round.number);
+            },
+            |name, _result| {
+                println!("\n[tool] {name}");
             },
         )
         .await?;

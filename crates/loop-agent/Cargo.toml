@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 loop-core.workspace = true
 loop-providers.workspace = true
+loop-tools.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

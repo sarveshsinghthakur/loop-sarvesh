@@ -270,3 +270,92 @@ fn redact_removes_common_key_shapes() {
         "failed with [REDACTED] and [REDACTED]"
     );
 }
+
+fn tool_request(format: ApiFormat) -> ChatRequest {
+    let mut cfg = ProviderConfig::new("test", "http://127.0.0.1:1");
+    cfg.api_format = format;
+    let client = Client::new(cfg, "k").unwrap();
+    let mut request = ChatRequest::new(
+        "test-model",
+        vec![
+            ChatMessage::user("list the folder"),
+            ChatMessage::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "list_dir".into(),
+                    arguments: r#"{"path":"."}"#.into(),
+                }],
+            ),
+            ChatMessage::tool_result("call_1", "list_dir", "1 entry: notes.txt"),
+        ],
+    );
+    request.tools = vec![ToolDefinition {
+        name: "list_dir".into(),
+        description: "List a folder.".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"],
+        }),
+    }];
+    let _ = client;
+    request
+}
+
+#[test]
+fn openai_body_carries_tools_and_tool_results() {
+    let mut cfg = ProviderConfig::new("test", "http://127.0.0.1:1");
+    cfg.api_format = ApiFormat::OpenAi;
+    let client = Client::new(cfg, "k").unwrap();
+    let body = client
+        .body(&tool_request(ApiFormat::OpenAi), false)
+        .unwrap();
+    assert_eq!(body["tools"][0]["type"], "function");
+    assert_eq!(body["tools"][0]["function"]["name"], "list_dir");
+    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(
+        body["messages"][1]["tool_calls"][0]["function"]["arguments"],
+        r#"{"path":"."}"#
+    );
+    assert_eq!(body["messages"][2]["role"], "tool");
+    assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
+}
+
+#[test]
+fn anthropic_body_carries_tools_and_tool_results() {
+    let mut cfg = ProviderConfig::new("test", "http://127.0.0.1:1");
+    cfg.api_format = ApiFormat::Anthropic;
+    let client = Client::new(cfg, "k").unwrap();
+    let body = client
+        .body(&tool_request(ApiFormat::Anthropic), false)
+        .unwrap();
+    assert_eq!(body["tools"][0]["name"], "list_dir");
+    assert!(body["tools"][0]["input_schema"].is_object());
+    assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+    assert_eq!(body["messages"][1]["content"][0]["input"]["path"], ".");
+    assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+    assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "call_1");
+}
+
+#[test]
+fn gemini_body_carries_tools_and_tool_results() {
+    let mut cfg = ProviderConfig::new("test", "http://127.0.0.1:1");
+    cfg.api_format = ApiFormat::Gemini;
+    let client = Client::new(cfg, "k").unwrap();
+    let body = client
+        .body(&tool_request(ApiFormat::Gemini), false)
+        .unwrap();
+    assert_eq!(
+        body["tools"][0]["functionDeclarations"][0]["name"],
+        "list_dir"
+    );
+    assert_eq!(
+        body["contents"][1]["parts"][0]["functionCall"]["args"]["path"],
+        "."
+    );
+    assert_eq!(
+        body["contents"][2]["parts"][0]["functionResponse"]["name"],
+        "list_dir"
+    );
+}

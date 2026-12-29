@@ -169,8 +169,8 @@ Key columns already used by `loop-storage`:
 |---|---|---|
 | `loop-core` | done for now | `cargo test -p loop-core` |
 | `loop-storage` | reads the live DB, writes new chats | 2 tests; `loop-rs doctor` on the real file |
-| `loop-providers` | openai, anthropic, gemini; stream and non-stream; retry; key redaction | 12 tests against a local mock server |
-| `loop-agent` | work loop with a judge, round budget | 4 tests |
+| `loop-providers` | openai, anthropic, gemini; stream and non-stream; retry; key redaction; tool calls and tool results in all three formats | 15 tests against a local mock server |
+| `loop-agent` | work loop with a judge, round budget, tool calling behind the approval gate | 6 tests, including a tool call and a denied tool |
 | `loop-tools` | read, write, edit, list, mkdir, copy, move, delete, search, run a program; approval gate | 8 tests; ran `tool` commands by hand |
 | `loop-download` | URL checks, redirect checks, size limit, quarantine, SHA-256 | 12 tests; one real download from example.com |
 | `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV engine, JSON report, verdict with exit code | 19 tests on synthetic files; real scans of a page, a text file and a fake program |
@@ -184,6 +184,12 @@ the `LOOP_API_KEY` environment variable; it is never written to disk.
 `loop-rs agent run` answers, then asks a judge model for `DONE` or
 `CONTINUE: <what is left>`. It stops after `--rounds` (default 4) and exits
 with code 2 when the work is not done.
+
+The worker can use the tools: read, write, edit, list, mkdir, copy, move,
+delete, search and run a program, inside `--root` (default: the current
+folder). A sensitive tool asks on the terminal before it runs; `--yes`
+approves every call, and `--no-tools` turns the tools off. A refused tool
+comes back to the model as an error, so the model can see that it was stopped.
 
 `loop-rs tool` gives the same file and shell tools to a human. Every tool
 stays inside `--root` (default: the current folder): a path that leaves it is
@@ -228,9 +234,8 @@ result from an engine. An engine that fails makes the verdict no better.
 
 1. Add the YARA and Windows Defender engines next to ClamAV.
 2. Add `security remediate` and a quarantine manifest.
-3. Add tool calling inside the agent loop.
-4. Port the remaining CLI commands from `cli/ui/commands.py`.
-5. Add the Ratatui screen shell.
+3. Port the remaining CLI commands from `cli/ui/commands.py`.
+4. Add the Ratatui screen shell.
 4. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
 5. Add Loop-Dive as a small always-on-top window.
