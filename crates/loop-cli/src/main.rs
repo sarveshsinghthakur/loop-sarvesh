@@ -773,6 +773,13 @@ async fn slash(
         "stop" => {
             println!("Stop is not supported while streaming; use Ctrl+C.");
         }
+        "copy" => {
+            if let Some((_, answer)) = transcript.last() {
+                println!("{answer}");
+            } else {
+                println!("Nothing to copy yet.");
+            }
+        }
         "attach" => {
             let path = args.trim();
             if path.is_empty() {

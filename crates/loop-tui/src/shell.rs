@@ -247,6 +247,12 @@ impl App {
                     text: "stopped".into(),
                 });
             }
+            "copy" => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: "Copy the last answer from the GUI, or select it in the terminal.".into(),
+                });
+            }
             "exit" => {
                 self.quit = true;
             }
