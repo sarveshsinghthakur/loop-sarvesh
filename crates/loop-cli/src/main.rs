@@ -132,6 +132,22 @@ enum SecurityAction {
         #[arg(long)]
         json: bool,
     },
+    /// Move a file that needs attention into quarantine and record it.
+    Remediate {
+        path: PathBuf,
+        /// Quarantine folder. Defaults to the data folder's quarantine.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Move the file even when the scan found nothing.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List the files in the quarantine manifest.
+    Quarantine {
+        /// Quarantine folder. Defaults to the data folder's quarantine.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// Show which checks and engines can run.
     Status,
 }
@@ -722,6 +738,65 @@ async fn security(action: SecurityAction, paths: &LoopPaths) -> Result<()> {
             }
             print_report(&report, json);
         }
+        SecurityAction::Remediate { path, dir, force } => {
+            let dir = dir.unwrap_or_else(|| quarantine_dir(paths));
+            let report = loop_security::scan_file_auto(&path)?;
+            println!("verdict  {}", report.verdict.as_str());
+            if !report.needs_attention() && !force {
+                bail!(
+                    "the scan found nothing that needs a move. Add --force to move the file anyway"
+                );
+            }
+            let reason = if report.findings.is_empty() {
+                "moved on request".to_string()
+            } else {
+                report
+                    .findings
+                    .iter()
+                    .map(|f| f.title.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            let entry = loop_security::quarantine::remediate(
+                &path,
+                &dir,
+                &report.sha256,
+                report.size,
+                report.verdict.as_str(),
+                &reason,
+            )?;
+            println!(
+                "moved    {} -> {}",
+                entry.original_path,
+                dir.join(&entry.quarantined_name).display()
+            );
+            println!("sha256   {}", entry.sha256);
+            println!("reason   {}", entry.reason);
+            println!(
+                "manifest {}",
+                loop_security::quarantine::manifest_path(&dir).display()
+            );
+            println!(
+                "\nThe bytes did not change. The file cannot run from quarantine by accident."
+            );
+        }
+        SecurityAction::Quarantine { dir } => {
+            let dir = dir.unwrap_or_else(|| quarantine_dir(paths));
+            let list = loop_security::quarantine::read_manifest(&dir)?;
+            if list.is_empty() {
+                println!("No file in quarantine ({}).", dir.display());
+            } else {
+                for entry in list {
+                    println!(
+                        "{:<10} {:<28} {:<40} {}",
+                        entry.verdict,
+                        entry.quarantined_name,
+                        &entry.sha256[..entry.sha256.len().min(16)],
+                        entry.original_path
+                    );
+                }
+            }
+        }
         SecurityAction::Status => {
             let engines = loop_security::detected_engines();
             if engines.is_empty() {
@@ -736,11 +811,12 @@ async fn security(action: SecurityAction, paths: &LoopPaths) -> Result<()> {
                 }
             }
             println!("checks    type from bytes, name against bytes, file end, headers, locked archives, text hints");
+            let missing = loop_security::engine::missing_engines();
+            for line in &missing {
+                println!("not run   {line}");
+            }
             if engines.is_empty() {
-                println!("not run   ClamAV, YARA rules, Windows Defender");
-                println!("\nNo virus engine ran. Install ClamAV, or set LOOP_CLAMAV to clamscan.");
-            } else {
-                println!("not run   YARA rules, Windows Defender");
+                println!("\nNo virus engine ran. Install ClamAV, YARA or Windows Defender, or set LOOP_CLAMAV, LOOP_YARA and LOOP_YARA_RULES.");
             }
         }
     }

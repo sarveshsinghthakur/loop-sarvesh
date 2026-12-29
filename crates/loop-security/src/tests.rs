@@ -1,7 +1,7 @@
 //! Tests use small synthetic files. No test claims a real scan result.
 
 use super::*;
-use engine::{parse_clamscan, ClamAv, Engine, EngineOutcome};
+use engine::{parse_clamscan, parse_defender, parse_yara, ClamAv, Engine, EngineOutcome};
 use filetype::{double_extension, extension_conflicts, sniff, FileKind};
 use std::path::Path;
 
@@ -261,6 +261,84 @@ fn an_engine_finding_does_not_hide_a_bad_structure() {
     })];
     run_engines(&mut report, Path::new("invoice.pdf"), &engines);
     assert_eq!(report.verdict, Verdict::Suspicious);
+}
+
+#[test]
+fn yara_output_becomes_a_result() {
+    assert_eq!(parse_yara(Some(0), "", ""), EngineOutcome::Clean);
+    assert_eq!(
+        parse_yara(Some(0), "Suspicious_PowerShell /tmp/a.ps1\n", ""),
+        EngineOutcome::Found("Suspicious_PowerShell".into())
+    );
+    match parse_yara(Some(1), "", "error: could not open rules\n") {
+        EngineOutcome::Failed(text) => assert!(text.contains("could not open rules")),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    match parse_yara(None, "", "") {
+        EngineOutcome::Failed(text) => assert!(text.contains("without a code")),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_yara_engine_without_rules_does_not_claim_clean() {
+    let engine = engine::Yara::at(Path::new("no-such-yara"), Path::new("no-such-rules.yar"));
+    match engine.scan(Path::new("anything.txt")) {
+        EngineOutcome::Failed(text) => assert!(text.starts_with("YARA")),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn defender_output_becomes_a_result() {
+    assert_eq!(
+        parse_defender(Some(0), "found no threats\n", ""),
+        EngineOutcome::Clean
+    );
+    assert_eq!(
+        parse_defender(
+            Some(2),
+            "Threat information:\n----------------------\nName: EICAR_Test_File\n",
+            ""
+        ),
+        EngineOutcome::Found("EICAR_Test_File".into())
+    );
+    assert_eq!(
+        parse_defender(Some(2), "Scanning file found 1 threats.\n", ""),
+        EngineOutcome::Found("Defender detection".into())
+    );
+    // The real failure on this machine: exit 2, no threat in the output.
+    match parse_defender(
+        Some(2),
+        "Scan starting...\nCmdTool: Failed with hr = 0x80508023.\n",
+        "",
+    ) {
+        EngineOutcome::Failed(text) => {
+            assert!(text.contains("did not finish"));
+            assert!(text.contains("0x80508023"));
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    match parse_defender(Some(2), "", "") {
+        EngineOutcome::Failed(text) => assert!(text.contains("did not finish")),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    match parse_defender(Some(3), "", "the scan did not run\n") {
+        EngineOutcome::Failed(text) => assert!(text.contains("exit code 3")),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_engine_is_listed_with_a_reason() {
+    // This machine has no engine, so every known engine must have a line.
+    // The test only checks the shape of a line, not the machine.
+    for line in engine::missing_engines() {
+        assert!(
+            engine::ENGINE_NAMES.iter().any(|n| line.starts_with(n)),
+            "every missing-engine line names the engine: {line}"
+        );
+    }
 }
 
 #[test]

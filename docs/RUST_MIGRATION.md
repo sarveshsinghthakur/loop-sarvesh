@@ -173,7 +173,7 @@ Key columns already used by `loop-storage`:
 | `loop-agent` | work loop with a judge, round budget, tool calling behind the approval gate | 6 tests, including a tool call and a denied tool |
 | `loop-tools` | read, write, edit, list, mkdir, copy, move, delete, search, run a program; approval gate | 8 tests; ran `tool` commands by hand |
 | `loop-download` | URL checks, redirect checks, size limit, quarantine, SHA-256 | 12 tests; one real download from example.com |
-| `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV engine, JSON report, verdict with exit code | 19 tests on synthetic files; real scans of a page, a text file and a fake program |
+| `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV, YARA and Windows Defender engines, JSON report, verdict with exit code, quarantine with a manifest | 26 tests on synthetic files; real scans of a page, a text file and a fake program |
 | `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run`, `tool`, `download`, `security` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
 
@@ -220,21 +220,44 @@ The scan looks at structure: the type from the first bytes, the name against
 those bytes, the end of the file, program headers, locked archives, and text
 hints such as an encoded PowerShell line. A text hint is a hint, not proof.
 
-The scan also runs ClamAV when `clamscan` is on the PATH, or when
-`LOOP_CLAMAV` names the program. `loop-rs security status` shows which engine
-was found. An engine hit gives `MALICIOUS_DETECTED` and a `CRITICAL` finding
-with the signature name.
+The scan also runs the malware engines. `loop-rs security status` shows which
+engines are ready, and why the others are not.
+
+- ClamAV: `clamscan` on the PATH, or `LOOP_CLAMAV` to name the program.
+- YARA: `yara`/`yara64.exe` on the PATH or `LOOP_YARA`, plus a rules file in
+  `LOOP_YARA_RULES`. Without rules the engine fails; it does not say clean.
+- Windows Defender: `MpCmdRun.exe` in the usual Windows folder, or
+  `LOOP_MPCMDRUN`. The scan runs with `-DisableRemediation`, so Defender never
+  changes the file. Defender exits with code 2 both for a detection and for a
+  failed scan, so the adapter needs a threat name, or a line that says the scan
+  found threats, before it reports a hit. Otherwise the engine is listed as
+  not run.
+
+An engine hit gives `MALICIOUS_DETECTED` and a `CRITICAL` finding with the
+signature name.
+
+On this machine Windows Defender is found, but its scan stops with
+`0x80508023`. The report then says that the engine did not run, and the
+verdict stays `SUSPICIOUS` or `PARTIALLY_SCANNED`. No engine result is made up.
 
 A report never says that a file is safe unless an engine really ran and found
 nothing. Without an engine the verdict is `PARTIALLY_SCANNED`, and the report
 lists the engines that did not run. `NO_DETECTIONS` is reserved for a clean
 result from an engine. An engine that fails makes the verdict no better.
 
+### Quarantine
+
+`loop-rs security remediate <path>` scans the file, then moves it into the
+quarantine folder. It refuses a file that the scan found nothing wrong with,
+unless `--force` is given. The bytes do not change, the new name ends with
+`.quarantine` so the file cannot run by accident, and one line is added to
+`manifest.jsonl`: the original path, size, SHA-256, verdict, reason and time.
+`loop-rs security quarantine` prints that list. A file that is already in the
+quarantine folder is refused.
+
 ## 7. Next actions
 
-1. Add the YARA and Windows Defender engines next to ClamAV.
-2. Add `security remediate` and a quarantine manifest.
-3. Port the remaining CLI commands from `cli/ui/commands.py`.
+1. Port the remaining CLI commands from `cli/ui/commands.py`.
 4. Add the Ratatui screen shell.
 4. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.

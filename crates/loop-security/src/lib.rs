@@ -9,6 +9,7 @@
 
 pub mod engine;
 pub mod filetype;
+pub mod quarantine;
 
 use chrono::Utc;
 use engine::{Engine, EngineOutcome};
@@ -233,6 +234,12 @@ pub fn detected_engines() -> Vec<Box<dyn Engine>> {
     if let Some(clam) = engine::ClamAv::detect() {
         list.push(Box::new(clam));
     }
+    if let Some(yara) = engine::Yara::detect() {
+        list.push(Box::new(yara));
+    }
+    if let Some(defender) = engine::Defender::detect() {
+        list.push(Box::new(defender));
+    }
     list
 }
 
@@ -253,9 +260,13 @@ fn run_engines(report: &mut Report, path: &Path, engines: &[Box<dyn Engine>]) {
         // No engine is installed, so the report keeps its honest note.
         return;
     }
-    report
-        .not_scanned
-        .retain(|line| !line.starts_with("ClamAV"));
+    // Every engine that ran reports for itself, so drop the lines that say
+    // that an engine was missing.
+    report.not_scanned.retain(|line| {
+        !engine::ENGINE_NAMES
+            .iter()
+            .any(|name| line.starts_with(name))
+    });
     for item in engines {
         let engine_name = item.name().to_string();
         let check_name = format!("engine {engine_name}");
@@ -557,11 +568,7 @@ fn analyse(path: String, name: String, sample: Sample) -> Report {
 
     // 9. Malware engines. Without an engine the report says so.
     let engines: Vec<String> = Vec::new();
-    let not_scanned: Vec<String> = vec![
-        "ClamAV: not found (install clamscan or set LOOP_CLAMAV)".into(),
-        "YARA rules: not connected yet".into(),
-        "Windows Defender: not connected yet".into(),
-    ];
+    let not_scanned: Vec<String> = engine::missing_engines();
     checks.push(check(
         "malware engines",
         if engines.is_empty() {
