@@ -770,6 +770,9 @@ async fn slash(
                 Err(e) => println!("\nerror: {e}"),
             }
         }
+        "stop" => {
+            println!("Stop is not supported while streaming; use Ctrl+C.");
+        }
         "attach" => {
             let path = args.trim();
             if path.is_empty() {

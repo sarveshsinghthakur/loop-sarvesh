@@ -240,6 +240,13 @@ impl App {
                     text: format!("theme  {}", self.theme),
                 });
             }
+            "stop" => {
+                self.sending = false;
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: "stopped".into(),
+                });
+            }
             "exit" => {
                 self.quit = true;
             }
