@@ -144,6 +144,14 @@ impl App {
                 if enter && !self.input.trim().is_empty() {
                     self.submit();
                 }
+                if ui.button("Copy").clicked() {
+                    if let Some((_, text)) = self.lines.iter().rev().find(|(who, _)| who == "loop") {
+                        ui.ctx().copy_text(text.clone());
+                        self.status = "Copied last answer.".to_string();
+                    } else {
+                        self.status = "Nothing to copy.".to_string();
+                    }
+                }
                 if ui.button("New").clicked() && self.command_tx.is_some() {
                     self.lines.clear();
                     self.answer.clear();
