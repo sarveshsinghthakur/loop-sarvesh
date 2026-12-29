@@ -9,9 +9,11 @@
 //! - `file <path>` — the file is there.
 //! - `text <path> contains <text>` — the file holds that text.
 //! - `hash <path> is <sha256>` — the file has that SHA-256.
+//! - `command <program> [args]` — the program exits 0.
 //!
 //! Every path stays inside the workspace root. A path that leaves it is
-//! blocked before anything is read.
+//! blocked before anything is read. A command runs only after a person
+//! approves it; without an approver it is blocked, never passed.
 
 use loop_core::{AcceptanceCriterion, CriterionStatus, VerificationReport, VerificationStatus};
 use sha2::{Digest, Sha256};
@@ -26,6 +28,8 @@ pub enum Check {
     TextContains { path: PathBuf, needle: String },
     /// The file has this SHA-256.
     Hash { path: PathBuf, sha256: String },
+    /// The program starts and exits 0.
+    Command { program: String, args: Vec<String> },
     /// This crate cannot check the method.
     Unsupported(String),
 }
@@ -65,6 +69,17 @@ pub fn parse_method(method: &str) -> Check {
         }
         return Check::Unsupported(method.to_string());
     }
+    if lower.starts_with("command ") {
+        let mut parts = split_words(method[8..].trim());
+        if parts.is_empty() {
+            return Check::Unsupported(method.to_string());
+        }
+        let program = parts.remove(0);
+        return Check::Command {
+            program,
+            args: parts,
+        };
+    }
     if lower.starts_with("file ") {
         let path = method[5..].trim();
         if !path.is_empty() {
@@ -73,6 +88,30 @@ pub fn parse_method(method: &str) -> Check {
         return Check::Unsupported(method.to_string());
     }
     Check::Unsupported(method.to_string())
+}
+
+/// Split a text into words, with `"` and `'` quotes.
+pub fn split_words(line: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => current.push(c),
+            (None, '"') | (None, '\'') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            (None, c) => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
 }
 
 fn split_once_ignore_case<'a>(text: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
@@ -109,8 +148,20 @@ fn inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(joined)
 }
 
-/// Check one criterion, and write what the check saw into it.
+/// A person says yes or no to one program. The text is what would run.
+pub type Approver<'a> = dyn FnMut(&str, &[String]) -> bool + 'a;
+
+/// Check one criterion without an approver. A `command` method is blocked.
 pub fn verify_one(root: &Path, criterion: &mut AcceptanceCriterion) -> CriterionStatus {
+    verify_one_approved(root, criterion, &mut |_, _| false)
+}
+
+/// Check one criterion, and write what the check saw into it.
+pub fn verify_one_approved(
+    root: &Path,
+    criterion: &mut AcceptanceCriterion,
+    approve: &mut Approver<'_>,
+) -> CriterionStatus {
     let check = parse_method(&criterion.method);
     let (status, actual, evidence) = match check {
         Check::Unsupported(method) => (
@@ -118,6 +169,7 @@ pub fn verify_one(root: &Path, criterion: &mut AcceptanceCriterion) -> Criterion
             format!("no check for this method: {method}"),
             None,
         ),
+        Check::Command { program, args } => run_program(root, &program, &args, approve),
         Check::FileExists(path) => match inside(root, &path) {
             Err(reason) => (CriterionStatus::Blocked, reason, None),
             Ok(full) => match std::fs::metadata(&full) {
@@ -203,6 +255,124 @@ pub fn verify_one(root: &Path, criterion: &mut AcceptanceCriterion) -> Criterion
     status
 }
 
+/// Run a program in the root, after the approver says yes.
+fn run_program(
+    root: &Path,
+    program: &str,
+    args: &[String],
+    approve: &mut Approver<'_>,
+) -> (CriterionStatus, String, Option<String>) {
+    let shown = format!("{program} {}", args.join(" "))
+        .trim_end()
+        .to_string();
+    if !approve(program, args) {
+        return (
+            CriterionStatus::Blocked,
+            format!("{shown} was not approved, so it did not run"),
+            None,
+        );
+    }
+    match run_with_timeout(root, program, args, std::time::Duration::from_secs(120)) {
+        Err(reason) => (
+            CriterionStatus::Failed,
+            format!("{shown}: {reason}"),
+            Some(format!("{shown} did not finish: {reason}")),
+        ),
+        Ok((code, output)) => {
+            let tail = tail_chars(&output, 2000);
+            let evidence = format!("{shown} exited {code}\n{tail}");
+            if code == 0 {
+                (
+                    CriterionStatus::Passed,
+                    format!("{shown} exited 0"),
+                    Some(evidence),
+                )
+            } else {
+                (
+                    CriterionStatus::Failed,
+                    format!("{shown} exited {code}"),
+                    Some(evidence),
+                )
+            }
+        }
+    }
+}
+
+fn run_with_timeout(
+    root: &Path,
+    program: &str,
+    args: &[String],
+    limit: std::time::Duration,
+) -> Result<(i32, String), String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start {program}: {e}"))?;
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => return Err(format!("cannot wait for {program}: {e}")),
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("it ran longer than {} s", limit.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let mut text = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        text.push_str(&String::from_utf8_lossy(&buf));
+    }
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = err.read_to_end(&mut buf);
+        if !buf.is_empty() {
+            text.push_str(&String::from_utf8_lossy(&buf));
+        }
+    }
+    Ok((status.code().unwrap_or(-1), text))
+}
+
+fn tail_chars(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.trim_end().to_string();
+    }
+    let skip = count - limit;
+    let tail: String = text.chars().skip(skip).collect();
+    format!("(the start was cut)\n{}…", tail.trim_end())
+}
+
+/// Check every criterion, with an approver for `command` methods.
+pub fn verify_approved(
+    root: &Path,
+    criteria: &mut [AcceptanceCriterion],
+    approve: &mut Approver<'_>,
+) -> VerificationStatus {
+    let mut any_blocked = false;
+    let mut any_failed = false;
+    for criterion in criteria.iter_mut() {
+        match verify_one_approved(root, criterion, approve) {
+            CriterionStatus::Failed => any_failed = true,
+            CriterionStatus::Blocked => any_blocked = true,
+            _ => {}
+        }
+    }
+    overall(any_failed, any_blocked, criteria.len())
+}
+
 /// Check every criterion. The returned status is the worst one.
 pub fn verify(root: &Path, criteria: &mut [AcceptanceCriterion]) -> VerificationStatus {
     let mut any_blocked = false;
@@ -238,6 +408,23 @@ pub fn report(
     mut criteria: Vec<AcceptanceCriterion>,
 ) -> VerificationReport {
     let status = verify(root, &mut criteria);
+    VerificationReport {
+        task_id: task_id.to_string(),
+        rounds,
+        status,
+        criteria,
+    }
+}
+
+/// Check the criteria with an approver, and return the report.
+pub fn report_approved(
+    task_id: &str,
+    rounds: u32,
+    root: &Path,
+    mut criteria: Vec<AcceptanceCriterion>,
+    approve: &mut Approver<'_>,
+) -> VerificationReport {
+    let status = verify_approved(root, &mut criteria, approve);
     VerificationReport {
         task_id: task_id.to_string(),
         rounds,

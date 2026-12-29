@@ -174,7 +174,7 @@ Key columns already used by `loop-storage`:
 | `loop-tools` | read, write, edit, list, mkdir, copy, move, delete, search, run a program; approval gate | 8 tests; ran `tool` commands by hand |
 | `loop-download` | URL checks, redirect checks, size limit, quarantine, SHA-256 | 12 tests; one real download from example.com |
 | `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV, YARA and Windows Defender engines, JSON report, verdict with exit code, quarantine with a manifest | 26 tests on synthetic files; real scans of a page, a text file and a fake program |
-| `loop-verifier` | acceptance criteria checked with real file evidence: file exists, text found, SHA-256 match; paths stay in the root | 8 tests on a temp folder |
+| `loop-verifier` | acceptance criteria checked with real evidence: file exists, text found, SHA-256 match, program exit code; paths stay in the root; commands ask first | 12 tests on a temp folder |
 | `loop-tui` | chat screen shell: sessions, turns, input line, command palette, keys | 8 tests, drawn with the Ratatui test backend |
 | `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat` with slash commands, `ui`, `verify`, `agent run`, `tool`, `download`, `security`, `commands` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
@@ -271,9 +271,13 @@ ran and saw the expected result, and the check writes what it saw into
 - `file <path>` — the file is there.
 - `text <path> contains <text>` — the file holds that text.
 - `hash <path> is <sha256>` — the file has that hash.
+- `command <program> [args]` — the program exits 0. It runs in the root, with
+  no stdin, a 120 s limit and its output saved as evidence. A person approves
+  each program first: the CLI asks `y/N`, and `--yes` approves every one.
+  Without an approver the criterion is `BLOCKED`, and it never runs.
 
-Any other method, such as `cargo test`, is `BLOCKED` with a reason: it is not
-checked, so it never counts as passed. A path that goes up a folder, or points
+Any other method is `BLOCKED` with a reason: it is not checked, so it never
+counts as passed. A path that goes up a folder, or points
 outside the root, is blocked before anything is read. Exit code 0 means every
 criterion passed, 2 means a check failed, 3 means a criterion could not be
 checked.
@@ -302,8 +306,7 @@ quarantine folder is refused.
 
 ## 7. Next actions
 
-1. Add a `command` criterion to the verifier, with an approval question.
-2. Connect the chat screen to a model, with a streaming answer.
+1. Connect the chat screen to a model, with a streaming answer.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
 3. Port the commands that are still `later`, as their backends arrive.

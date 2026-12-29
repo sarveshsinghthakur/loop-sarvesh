@@ -119,6 +119,87 @@ fn an_unknown_method_is_blocked_not_passed() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+fn pass_command() -> (String, Vec<String>) {
+    if cfg!(windows) {
+        ("cmd".into(), vec!["/C".into(), "echo done".into()])
+    } else {
+        ("sh".into(), vec!["-c".into(), "echo done".into()])
+    }
+}
+
+fn fail_command() -> (String, Vec<String>) {
+    if cfg!(windows) {
+        ("cmd".into(), vec!["/C".into(), "exit 3".into()])
+    } else {
+        ("sh".into(), vec!["-c".into(), "exit 3".into()])
+    }
+}
+
+#[test]
+fn a_command_runs_only_after_approval() {
+    let root = temp_root("command");
+    let (program, args) = pass_command();
+    let method = format!("command {program} {}", args.join(" "));
+
+    let mut denied = criterion("c1", &method);
+    let mut asked: Vec<String> = Vec::new();
+    let status = verify_one_approved(&root, &mut denied, &mut |program, _args| {
+        asked.push(program.to_string());
+        false
+    });
+    assert_eq!(status, CriterionStatus::Blocked);
+    assert_eq!(asked, vec![program.clone()]);
+    assert!(denied.evidence.is_none());
+
+    let mut allowed = criterion("c2", &method);
+    let status = verify_one_approved(&root, &mut allowed, &mut |_, _| true);
+    assert_eq!(status, CriterionStatus::Passed);
+    assert!(allowed.is_verified());
+    assert!(allowed.evidence.unwrap().contains("exited 0"));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_command_that_fails_makes_the_criterion_fail() {
+    let root = temp_root("command-fail");
+    let (program, args) = fail_command();
+    let mut item = criterion("c1", &format!("command {program} {}", args.join(" ")));
+    assert_eq!(
+        verify_one_approved(&root, &mut item, &mut |_, _| true),
+        CriterionStatus::Failed
+    );
+    assert!(item.actual.unwrap().contains("exited 3"));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_command_without_an_approver_is_blocked() {
+    let root = temp_root("command-deny");
+    let (program, args) = pass_command();
+    let mut item = criterion("c1", &format!("command {program} {}", args.join(" ")));
+    assert_eq!(verify_one(&root, &mut item), CriterionStatus::Blocked);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_command_line_splits_with_quotes() {
+    assert_eq!(
+        split_words("program \"two words\" three"),
+        vec![
+            "program".to_string(),
+            "two words".to_string(),
+            "three".to_string()
+        ]
+    );
+    assert_eq!(
+        parse_method("command cargo test --workspace"),
+        Check::Command {
+            program: "cargo".into(),
+            args: vec!["test".into(), "--workspace".into()]
+        }
+    );
+}
+
 #[test]
 fn the_report_uses_the_worst_result() {
     let root = temp_root("report");

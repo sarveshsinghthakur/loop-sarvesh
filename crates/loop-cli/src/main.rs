@@ -49,6 +49,9 @@ enum Command {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+        /// Run every `command` criterion without a question. Use with care.
+        #[arg(long)]
+        yes: bool,
     },
     /// Open the chat screen in the terminal.
     Ui,
@@ -282,7 +285,8 @@ async fn main() -> Result<()> {
             root,
             task,
             json,
-        } => verify(&criteria, root, task, json)?,
+            yes,
+        } => verify(&criteria, root, task, json, yes)?,
         Command::Ui => ui(&db_path).await?,
         Command::Commands { query } => list_commands(&query.join(" ")),
         Command::Doctor => doctor(&paths, &db_path).await?,
@@ -842,7 +846,13 @@ fn write_transcript(path: &Path, transcript: &[(String, String)]) -> Result<()> 
 }
 
 /// Check the criteria in a JSON file and print the report.
-fn verify(criteria: &Path, root: Option<PathBuf>, task: Option<String>, json: bool) -> Result<()> {
+fn verify(
+    criteria: &Path,
+    root: Option<PathBuf>,
+    task: Option<String>,
+    json: bool,
+    yes: bool,
+) -> Result<()> {
     let text = std::fs::read_to_string(criteria)
         .with_context(|| format!("read {}", criteria.display()))?;
     let list: Vec<loop_core::AcceptanceCriterion> = serde_json::from_str(&text)
@@ -853,7 +863,24 @@ fn verify(criteria: &Path, root: Option<PathBuf>, task: Option<String>, json: bo
     };
     let root = root.canonicalize().unwrap_or(root);
     let name = task.unwrap_or_else(|| "task".to_string());
-    let report = loop_verifier::report(&name, 1, &root, list);
+    let mut approver = |program: &str, args: &[String]| -> bool {
+        if yes {
+            return true;
+        }
+        use std::io::BufRead;
+        print!(
+            "\nrun \"{program} {}\" in {}? [y/N]: ",
+            args.join(" "),
+            root.display()
+        );
+        let _ = stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() {
+            return false;
+        }
+        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    };
+    let report = loop_verifier::report_approved(&name, 1, &root, list, &mut approver);
 
     if json {
         println!(
