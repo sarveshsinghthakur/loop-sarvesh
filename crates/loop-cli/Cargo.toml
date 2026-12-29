@@ -14,6 +14,7 @@ loop-storage.workspace = true
 loop-providers.workspace = true
 loop-agent.workspace = true
 loop-tools.workspace = true
+loop-download.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tokio = { workspace = true, features = ["io-std"] }

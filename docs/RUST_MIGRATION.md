@@ -172,7 +172,8 @@ Key columns already used by `loop-storage`:
 | `loop-providers` | openai, anthropic, gemini; stream and non-stream; retry; key redaction | 12 tests against a local mock server |
 | `loop-agent` | work loop with a judge, round budget | 4 tests |
 | `loop-tools` | read, write, edit, list, mkdir, copy, move, delete, search, run a program; approval gate | 8 tests; ran `tool` commands by hand |
-| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run`, `tool` | ran against a mock server and a temp folder |
+| `loop-download` | URL checks, redirect checks, size limit, quarantine, SHA-256 | 12 tests; one real download from example.com |
+| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run`, `tool`, `download` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
 
 `loop-rs chat` streams the answer. Add `--save` to keep the chat in the
@@ -188,6 +189,13 @@ stays inside `--root` (default: the current folder): a path that leaves it is
 refused, before any approval question. A write, edit, move, delete or program
 run asks for approval; without `--yes` it is denied. A program runs as
 executable plus argument list, never as one shell string.
+
+`loop-rs download <url> --dir <folder>` puts the file in quarantine with a
+random name and prints its size, type and SHA-256. Only http and https are
+allowed. A link to `localhost`, a loopback, private, link-local or cloud
+metadata address is refused, and every redirect is checked again. The size
+limit stops a runaway download, and a refused or cancelled download leaves no
+file behind. Nothing scans the file yet, so the command says so.
 
 What is still not ported: file and shell tools, the approval gate, the other
 20 commands of the Python CLI, all 22 GUI screens, connectors and Loop-Dive.

@@ -1,0 +1,16 @@
+[package]
+name = "loop-download"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+futures-util.workspace = true
+uuid.workspace = true
+sha2 = "0.10"
+url = "2"

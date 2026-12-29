@@ -910,6 +910,7 @@ dependencies = [
  "clap",
  "loop-agent",
  "loop-core",
+ "loop-download",
  "loop-providers",
  "loop-storage",
  "loop-tools",
@@ -925,6 +926,21 @@ dependencies = [
  "dirs",
  "serde",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "loop-download"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

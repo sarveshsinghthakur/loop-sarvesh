@@ -74,6 +74,19 @@ enum Command {
         #[command(subcommand)]
         action: AgentAction,
     },
+    /// Download a file from a link into quarantine and show its hash.
+    Download {
+        url: String,
+        /// Where to put the file. Defaults to the data folder's quarantine.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Allow private and local addresses. Off by default.
+        #[arg(long)]
+        allow_private: bool,
+        /// Largest file to accept, in megabytes.
+        #[arg(long, default_value_t = 512)]
+        max_mb: u64,
+    },
     /// Use the file and shell tools by hand.
     Tool {
         /// Workspace root. Defaults to the current folder.
@@ -209,6 +222,21 @@ async fn main() -> Result<()> {
                 },
             )
             .await?;
+        }
+        Command::Download {
+            url,
+            dir,
+            allow_private,
+            max_mb,
+        } => {
+            let dir = dir.unwrap_or_else(|| {
+                paths
+                    .database()
+                    .parent()
+                    .map(|p| p.join("quarantine"))
+                    .unwrap_or_else(|| paths.database())
+            });
+            download(&url, &dir, allow_private, max_mb).await?
         }
         Command::Tool { root, yes, action } => tool(root, yes, action).await?,
         Command::Agent { action } => match action {
@@ -507,6 +535,30 @@ async fn agent_run(db_path: &Path, options: AgentOptions) -> Result<()> {
         println!("left    {remaining}");
         std::process::exit(2);
     }
+    Ok(())
+}
+
+async fn download(url: &str, dir: &Path, allow_private: bool, max_mb: u64) -> Result<()> {
+    let policy = loop_download::NetworkPolicy {
+        allow_private,
+        max_bytes: max_mb.saturating_mul(1024 * 1024).max(1),
+        ..loop_download::NetworkPolicy::default()
+    };
+    let downloader = loop_download::Downloader::new(policy)?;
+    println!("url    {url}");
+    println!("dir    {}", dir.display());
+    if allow_private {
+        println!("note   private addresses are allowed for this run");
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let got = downloader.fetch(url, dir, &cancel).await?;
+    println!("name   {}", got.file_name);
+    println!("size   {} bytes", got.size);
+    println!("sha256 {}", got.sha256);
+    println!("type   {}", got.content_type.unwrap_or_else(|| "-".into()));
+    println!("final  {}", got.final_url);
+    println!("file   {}", got.path.display());
+    println!("\nThe file is in quarantine. Nothing scanned it yet.");
     Ok(())
 }
 
