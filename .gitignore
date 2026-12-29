@@ -31,3 +31,6 @@ loop-transcript-*.md
 Thumbs.db
 .idea/
 .vscode/
+
+# Rust
+/target

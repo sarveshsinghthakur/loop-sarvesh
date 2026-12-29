@@ -1,0 +1,174 @@
+# LOOP → Rust migration
+
+Status: **Phase 1 (audit) done. Phase 2 (foundation) started.**
+Date of audit: December 29, 2026.
+Measured on branch `main` at commit `1e53d3e`.
+
+## 0. What exists in Rust now
+
+Rust 1.101.0 is installed (`stable-x86_64-pc-windows-msvc`).
+
+```text
+Cargo.toml            workspace
+crates/loop-core      shared types, errors, data-folder paths
+crates/loop-storage    read access to the real loop.db (SQLx + SQLite)
+crates/loop-cli       binary `loop-rs`
+```
+
+`loop-rs` runs today and reads the real database:
+
+```text
+$ loop-rs doctor
+loop-rs 0.1.0
+data folder   C:\Users\SarveshSingh\AppData\Local\loop
+database      C:\Users\SarveshSingh\AppData\Local\loop\loop.db
+status        ok
+conversations 14
+messages      163
+providers     1
+
+$ loop-rs history --limit 2
+$ loop-rs models
+```
+
+Checks that pass: `cargo fmt --all -- --check`, `cargo test --workspace`
+(5 tests), `cargo clippy --workspace --all-targets -- -D warnings`.
+
+This is 3 crates of about 25 planned crates. The GUI, the interactive CLI
+screen, agents, providers and Loop-Dive are **not** ported yet. The Python app
+is still the production app and still runs.
+
+## 1. What the repository has today
+
+Counted with `git ls-files` and `wc -l`. No Rust code exists yet.
+
+| Area | Files | Lines | Notes |
+| --- | --- | --- | --- |
+| `backend/` (Python, FastAPI) | 198 | ~41,000 (whole tree) | 33 API routers, agent engine, providers, connectors, scanner, scheduler, workflows, voice, images, MCP, storage |
+| `cli/` (Python, Textual-style UI) | 12 | included above | `main.py`, `ui/app.py`, `ui/commands.py`, `ui/dialogs.py`, `ui/modals.py`, `ui/session.py`, `ui/sidebar.py`, `ui/theme.py`, `ui/widgets.py` |
+| `frontend/src` (Next.js + React) | 33 | 13,445 | 22 route pages, `components/Shell.tsx`, `lib/api.ts`, `lib/store.tsx` |
+| `site/` (static site) | 21 | — | marketing site |
+| `backend/tests` | 42 test files | — | pytest suites for agent, chat, CLI, computer, connectors, providers, scheduler, storage, themes, workflows |
+| legacy JS (`src/*.js`, `bin/cli.js`) | 5 | — | old Node CLI, not the primary path |
+
+### GUI screens to port (22 routes)
+
+`/` chat, `/history`, `/agents`, `/agent-manager`, `/security`, `/files`,
+`/connectors`, `/models`, `/email`, `/computer`, `/operator`, `/scheduler`,
+`/voice`, `/coding`, `/images`, `/icons`, `/workflows`, `/automation`,
+`/tasks`, `/theme`, `/settings`, `/setup`.
+
+### API surface to port (33 routers)
+
+`agent_manager, agents, chat, coding, commands, computer, computer_local,
+connectors, custom_connector, email, files, history, icons, images, mcp,
+memory, models, operator, providers, quarantine, quick, remediation,
+scheduler, schedules, security, settings, skills, storage, system, tasks,
+themes, voice, workflows`.
+
+### Backend packages to port
+
+`agent_manager, agents, api, automation, coding, computer, connectors, core,
+database, email, filesystem, images, mcp, operator, providers, remediation,
+scanner, scheduling, schemas, security, services, skills, themes, voice,
+workflows`.
+
+### Persistence
+
+- `backend/database/storage.py` holds the schema and the migration runner
+  (`alembic_version` is created there).
+- Storage backend can be SQLite (default) or PostgreSQL (`loop` database on
+  Neon is configured). The Rust port must read the same files and tables.
+- There is no `migrations/` directory yet. The Rust port must add one.
+
+## 2. Honest scope estimate
+
+This is a rewrite of about 55,000 lines of Python and TypeScript into Rust.
+It is not a one-day task. A realistic order of work:
+
+| Phase | Work | Realistic effort |
+| --- | --- | --- |
+| 1 | Audit and inventory | done (this file) |
+| 2 | Cargo workspace, shared types, errors, tracing, config, SQLx storage | 1–2 weeks |
+| 3 | Providers, agent engine, connectors, scheduler | 3–4 weeks |
+| 4 | CLI in Ratatui (`loop` binary) | 2 weeks |
+| 5 | GUI in egui/eframe, 22 screens | 4–6 weeks |
+| 6 | Loop-Dive floating window, screen capture, input | 3–4 weeks |
+| 7 | Recursive verifier and critic agents | 2 weeks |
+| 8 | Parity tests, data migration, remove legacy code | 2 weeks |
+
+Total: roughly 4 to 6 months of full-time work. Any claim of a finished
+Rust GUI and CLI in one session would be false.
+
+## 3. Environment blocker
+
+`cargo` and `rustc` are **not installed** on this Windows machine.
+Phase 2 needs them:
+
+```bash
+winget install Rustlang.Rustup
+# or: curl https://sh.rustup.rs -sSf | sh
+rustup default stable
+```
+
+Then:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+cargo build --workspace --release
+```
+
+## 4. Planned workspace
+
+```text
+crates/
+  loop-core/        shared types, errors, events, config, permissions
+  loop-storage/     SQLx + SQLite/PostgreSQL, migrations, backups
+  loop-providers/   OpenAI-compatible, Gemini, Anthropic, DeepSeek,
+                    OpenRouter, Groq, Mistral, Ollama, custom
+  loop-agent/       orchestrator, tool registry, task controller
+  loop-reasoning/   plan, act, observe, evaluate, revise
+  loop-verifier/    acceptance criteria, evidence, critic agent
+  loop-connectors/  OAuth, MCP bridge, Composio-style connectors
+  loop-computer/    typed desktop actions, screen capture, input
+  loop-dive/        floating window, hotkeys, compact/expanded states
+  loop-cli/         Ratatui CLI (replaces cli/)
+  loop-gui/         egui/eframe GUI (replaces frontend/)
+  loop-scheduler/   persistent jobs
+  loop-workflows/   node graph
+  loop-tests/       parity and integration tests
+```
+
+The Python backend stays the running product until the Rust CLI and GUI pass
+parity tests. Decommissioning is the last step, not the first.
+
+## 5. Database facts for the port
+
+The live database is `%LOCALAPPDATA%\loop\loop.db` with 30 tables:
+`agent_profiles, audit_log, connector_accounts, connector_audit, conversations,
+email_drafts, findings, image_generations, memory_items, messages,
+operator_macros, operator_notifications, operator_profiles,
+operator_recordings, operator_task_events, operator_tasks, operator_transfers,
+providers, quarantine, remediations, scans, schedule_runs, schedule_tasks,
+scheduled_jobs, settings, skills, tasks, tool_invocations, workflow_runs,
+workflows`.
+
+Key columns already used by `loop-storage`:
+`conversations(id, title, agent, model, archived, updated_at)`,
+`messages(id, conversation_id, role, content, model, created_at)`,
+`providers(id, name, kind, default_model, enabled, is_local, last_status)`,
+`settings(key, value)`.
+
+`scripts/audit_db.py` prints this schema again at any time.
+
+## 6. Next actions
+
+1. Install the Rust toolchain (needs user approval).
+2. Create `cargo` workspace and `loop-core` with shared types and events.
+3. Add `loop-storage` that opens the existing SQLite file and reads real data.
+4. Build `loop-cli` with `loop --version`, `loop chat`, `loop models` first,
+   then move each slash command from `cli/ui/commands.py`.
+5. Port screens in this order: chat, history, models, settings, connectors,
+   then the remaining 17.
