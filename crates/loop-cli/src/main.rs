@@ -958,11 +958,13 @@ async fn ui(db_path: &Path) -> Result<()> {
             let model = client.config().model_or(None);
             let mut chat = Chat::new(
                 client,
-                if model.is_empty() { None } else { Some(model) },
+                if model.is_empty() { None } else { Some(model.clone()) },
                 "You are LOOP, a careful coding assistant. Answer briefly.",
             );
             let (command_tx, command_rx) = std::sync::mpsc::channel::<loop_tui::Command>();
             let (update_tx, update_rx) = std::sync::mpsc::channel::<loop_tui::Update>();
+            let db_for_worker = db_path.to_path_buf();
+            let model_for_worker = if model.is_empty() { app.model.clone() } else { model };
             std::thread::spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -975,17 +977,39 @@ async fn ui(db_path: &Path) -> Result<()> {
                     }
                 };
                 runtime.block_on(async move {
+                    let store = Store::open_rw(&db_for_worker).await.ok();
+                    let mut conversation_id: Option<String> = None;
                     // The command channel closes when the screen quits.
                     while let Ok(cmd) = command_rx.recv() {
                         match cmd {
                             loop_tui::Command::Prompt(prompt) => {
+                                if let (Some(store), None) = (&store, conversation_id.as_ref()) {
+                                    if let Ok(id) = store
+                                        .create_conversation("Rust chat", "assistant", &model_for_worker, None)
+                                        .await
+                                    {
+                                        conversation_id = Some(id);
+                                    }
+                                }
+                                if let (Some(store), Some(id)) = (&store, conversation_id.as_deref()) {
+                                    let _ = store
+                                        .append_message(id, Role::User, &prompt, Some(&model_for_worker))
+                                        .await;
+                                }
                                 let answer = chat
                                     .send(&prompt, |token| {
                                         let _ = update_tx.send(loop_tui::Update::Token(token.to_string()));
                                     })
                                     .await;
                                 match answer {
-                                    Ok(_) => {
+                                    Ok(text) => {
+                                        if let (Some(store), Some(id)) =
+                                            (&store, conversation_id.as_deref())
+                                        {
+                                            let _ = store
+                                                .append_message(id, Role::Assistant, &text, Some(&model_for_worker))
+                                                .await;
+                                        }
                                         let _ = update_tx.send(loop_tui::Update::Done);
                                     }
                                     Err(e) => {
@@ -999,6 +1023,7 @@ async fn ui(db_path: &Path) -> Result<()> {
                             }
                             loop_tui::Command::ClearHistory => {
                                 chat.clear_history();
+                                conversation_id = None;
                                 let _ = update_tx.send(loop_tui::Update::Note("history cleared".to_string()));
                             }
                         }
