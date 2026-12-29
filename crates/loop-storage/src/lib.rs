@@ -278,6 +278,16 @@ impl Store {
     }
 
     /// Add one message to a chat. Returns its id.
+    pub async fn set_conversation_title(&self, id: &str, title: &str) -> Result<()> {
+        sqlx::query("update conversations set title = ? where id = ?")
+            .bind(title)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LoopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     pub async fn append_message(
         &self,
         conversation_id: &str,

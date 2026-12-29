@@ -57,6 +57,8 @@ pub struct App {
     pub scan_path: String,
     pub scan_result: String,
     pub scan_rx: Option<Receiver<String>>,
+    pub rename_title: String,
+    pub rename_rx: Option<Receiver<Result<(), String>>>,
     pub db_path: Option<PathBuf>,
     pub connected: bool,
     pub sending: bool,
@@ -72,6 +74,7 @@ impl eframe::App for App {
         self.drain_messages();
         self.drain_settings();
         self.drain_scan();
+        self.drain_rename();
         self.handle_palette_keys(ui);
 
         egui::Panel::top("header").show(ui, |ui| {
@@ -312,6 +315,31 @@ impl App {
         }
     }
 
+    fn drain_rename(&mut self) {
+        if let Some(rx) = &self.rename_rx {
+            if let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(()) => {
+                        self.status = "Renamed.".to_string();
+                        if let Some(id) = &self.selected_conversation {
+                            for (cid, title) in &mut self.conversations {
+                                if cid == id {
+                                    *title = self.rename_title.clone();
+                                }
+                            }
+                            for s in &mut self.sessions {
+                                // sessions only stores titles; best effort no id. Leave as is.
+                                let _ = s;
+                            }
+                        }
+                    }
+                    Err(e) => self.status = format!("rename failed: {e}"),
+                }
+                self.rename_rx = None;
+            }
+        }
+    }
+
     fn drain_scan(&mut self) {
         if let Some(rx) = &self.scan_rx {
             if let Ok(res) = rx.try_recv() {
@@ -353,6 +381,9 @@ impl App {
     }
 
     fn load_conversation_messages(&mut self, id: String) {
+        if let Some((_, title)) = self.conversations.iter().find(|(cid, _)| cid == &id) {
+            self.rename_title = title.clone();
+        }
         self.selected_conversation = Some(id.clone());
         self.conversation_messages.clear();
         self.loading_messages = true;
@@ -433,6 +464,36 @@ impl App {
             }
             if self.conversations.is_empty() {
                 ui.label("No conversations.");
+            }
+            if let Some(id) = self.selected_conversation.clone() {
+                ui.separator();
+                ui.label("rename selected");
+                ui.text_edit_singleline(&mut self.rename_title);
+                if ui.button("Rename").clicked()
+                    && !self.rename_title.trim().is_empty()
+                    && self.rename_rx.is_none()
+                {
+                    let title = self.rename_title.trim().to_string();
+                    let db = self.db_path.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.rename_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let res = (|| -> Result<(), String> {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| e.to_string())?;
+                            rt.block_on(async {
+                                let store = Store::open_rw(db.as_ref().unwrap())
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                store.set_conversation_title(&id, &title).await.map_err(|e| e.to_string())
+                            })
+                        })();
+                        let _ = tx.send(res);
+                    });
+                    self.status = "Renaming...".to_string();
+                }
             }
         });
 
