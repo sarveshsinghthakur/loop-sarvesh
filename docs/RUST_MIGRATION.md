@@ -178,7 +178,8 @@ Key columns already used by `loop-storage`:
 | `loop-tui` | chat screen: sessions, turns, input line, command palette, keys, streaming answer from one worker thread | 9 tests, drawn with the Ratatui test backend |
 | `loop-gui` | egui/eframe desktop: chat with slash commands, history, models, settings (read/write); streams answers from a worker thread; loads messages | builds; `loop-gui` binary opens a window |
 | `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat` with slash commands, `ui`, `verify`, `agent run`, `tool`, `download`, `security`, `commands` | ran against a mock server and a temp folder |
-| `loop-gui`, `loop-dive`, tools, connectors | not started | — |
+| `loop-gui`, tools, connectors | not started | — |
+| `loop-dive` | small always-on-top window reusing the GUI app | builds; `loop-dive` binary opens a window |
 
 `loop-rs chat` streams the answer. Add `--save` to keep the chat in the
 `conversations` and `messages` tables. The API key comes from `--api-key` or

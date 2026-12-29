@@ -1,0 +1,20 @@
+[package]
+name = "loop-dive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+loop-core = { path = "../loop-core" }
+loop-gui = { path = "../loop-gui" }
+loop-agent = { path = "../loop-agent" }
+loop-providers = { path = "../loop-providers" }
+loop-storage = { path = "../loop-storage" }
+eframe = "0.38"
+egui = "0.38"
+tokio = { workspace = true }
+dirs = { workspace = true }
+
+[[bin]]
+name = "loop-dive"
+path = "src/main.rs"

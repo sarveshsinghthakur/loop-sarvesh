@@ -11,6 +11,7 @@ members = [
     "crates/loop-verifier",
     "crates/loop-tui",
     "crates/loop-gui",
+  "crates/loop-dive",
     "crates/loop-cli",
 ]
 

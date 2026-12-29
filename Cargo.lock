@@ -2436,6 +2436,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "loop-dive"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "eframe",
+ "egui",
+ "loop-agent",
+ "loop-core",
+ "loop-gui",
+ "loop-providers",
+ "loop-storage",
+ "tokio",
+]
+
+[[package]]
 name = "loop-download"
 version = "0.1.0"
 dependencies = [
