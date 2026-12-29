@@ -173,7 +173,8 @@ Key columns already used by `loop-storage`:
 | `loop-agent` | work loop with a judge, round budget | 4 tests |
 | `loop-tools` | read, write, edit, list, mkdir, copy, move, delete, search, run a program; approval gate | 8 tests; ran `tool` commands by hand |
 | `loop-download` | URL checks, redirect checks, size limit, quarantine, SHA-256 | 12 tests; one real download from example.com |
-| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run`, `tool`, `download` | ran against a mock server and a temp folder |
+| `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, JSON report, verdict with exit code | 13 tests on synthetic files; real scans of a page, a text file and a fake program |
+| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run`, `tool`, `download`, `security` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
 
 `loop-rs chat` streams the answer. Add `--save` to keep the chat in the
@@ -197,14 +198,32 @@ metadata address is refused, and every redirect is checked again. The size
 limit stops a runaway download, and a refused or cancelled download leaves no
 file behind. Nothing scans the file yet, so the command says so.
 
-What is still not ported: file and shell tools, the approval gate, the other
-20 commands of the Python CLI, all 22 GUI screens, connectors and Loop-Dive.
+What is still not ported: the other 20 commands of the Python CLI, all 22 GUI
+screens, connectors and Loop-Dive.
 The Python app is still the product.
+
+### Security scan
+
+`loop-rs security scan-file <path>` reads one file and says what it is.
+`loop-rs security scan-url <url>` fetches the link into quarantine first, then
+scans the file there. Add `--json` for the full report. The exit code tells a
+script the answer: 0 for no finding, 2 for suspicious, 3 for malware, 4 for a
+cut off or locked file, 5 for an unknown type, 1 for a failed scan.
+
+The scan looks at structure: the type from the first bytes, the name against
+those bytes, the end of the file, program headers, locked archives, and text
+hints such as an encoded PowerShell line. A text hint is a hint, not proof.
+
+No virus engine is connected yet. A report therefore never says that a file is
+safe. The verdict is `PARTIALLY_SCANNED` and the report lists the engines that
+did not run. `NO_DETECTIONS` is reserved for a scan where an engine ran.
 
 ## 7. Next actions
 
-1. Add a tool registry (file read and write, shell) with an approval gate.
-2. Port the remaining CLI commands from `cli/ui/commands.py`.
+1. Connect a real malware engine (ClamAV first) so a clean scan can say
+   `NO_DETECTIONS`.
+2. Add tool calling inside the agent loop.
+3. Port the remaining CLI commands from `cli/ui/commands.py`.
 3. Add the Ratatui screen shell.
 4. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.

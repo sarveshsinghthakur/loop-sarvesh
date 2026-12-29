@@ -8,6 +8,8 @@
 //!   loop-rs agent run "fix the failing test"
 //!   loop-rs tool list
 //!   loop-rs tool run cargo -- test --workspace
+//!   loop-rs download https://example.com/
+//!   loop-rs security scan-url https://example.com/
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -87,6 +89,11 @@ enum Command {
         #[arg(long, default_value_t = 512)]
         max_mb: u64,
     },
+    /// Check a file or a link and report what it really is.
+    Security {
+        #[command(subcommand)]
+        action: SecurityAction,
+    },
     /// Use the file and shell tools by hand.
     Tool {
         /// Workspace root. Defaults to the current folder.
@@ -98,6 +105,35 @@ enum Command {
         #[command(subcommand)]
         action: ToolAction,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum SecurityAction {
+    /// Check one file on disk.
+    ScanFile {
+        path: PathBuf,
+        /// Print the full report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download a link into quarantine, then check the file.
+    ScanUrl {
+        url: String,
+        /// Where to put the file. Defaults to the data folder's quarantine.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Allow private and local addresses. Off by default.
+        #[arg(long)]
+        allow_private: bool,
+        /// Largest file to accept, in megabytes.
+        #[arg(long, default_value_t = 512)]
+        max_mb: u64,
+        /// Print the full report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show which checks and engines can run.
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -229,15 +265,10 @@ async fn main() -> Result<()> {
             allow_private,
             max_mb,
         } => {
-            let dir = dir.unwrap_or_else(|| {
-                paths
-                    .database()
-                    .parent()
-                    .map(|p| p.join("quarantine"))
-                    .unwrap_or_else(|| paths.database())
-            });
+            let dir = dir.unwrap_or_else(|| quarantine_dir(&paths));
             download(&url, &dir, allow_private, max_mb).await?
         }
+        Command::Security { action } => security(action, &paths).await?,
         Command::Tool { root, yes, action } => tool(root, yes, action).await?,
         Command::Agent { action } => match action {
             AgentAction::Run {
@@ -560,6 +591,117 @@ async fn download(url: &str, dir: &Path, allow_private: bool, max_mb: u64) -> Re
     println!("file   {}", got.path.display());
     println!("\nThe file is in quarantine. Nothing scanned it yet.");
     Ok(())
+}
+
+fn quarantine_dir(paths: &LoopPaths) -> PathBuf {
+    paths
+        .database()
+        .parent()
+        .map(|p| p.join("quarantine"))
+        .unwrap_or_else(|| paths.database())
+}
+
+async fn security(action: SecurityAction, paths: &LoopPaths) -> Result<()> {
+    match action {
+        SecurityAction::ScanFile { path, json } => {
+            let report = loop_security::scan_file(&path)?;
+            print_report(&report, json);
+        }
+        SecurityAction::ScanUrl {
+            url,
+            dir,
+            allow_private,
+            max_mb,
+            json,
+        } => {
+            let dir = dir.unwrap_or_else(|| quarantine_dir(paths));
+            let policy = loop_download::NetworkPolicy {
+                allow_private,
+                max_bytes: max_mb.saturating_mul(1024 * 1024).max(1),
+                ..loop_download::NetworkPolicy::default()
+            };
+            let downloader = loop_download::Downloader::new(policy)?;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let got = downloader.fetch(&url, &dir, &cancel).await?;
+            let report = loop_security::scan_file_as(&got.path, &got.file_name)?
+                .from_source(&got.source_url, &got.final_url);
+            if report.sha256 != got.sha256 {
+                eprintln!("warning: the hash changed between the download and the scan");
+            }
+            if !json {
+                println!("url      {url}");
+                println!("final    {}", got.final_url);
+                println!("file     {}", got.path.display());
+                println!();
+            }
+            print_report(&report, json);
+        }
+        SecurityAction::Status => {
+            println!("engines   none configured");
+            println!("checks    type from bytes, name against bytes, file end, headers, locked archives, text hints");
+            println!("not run   ClamAV, YARA rules, Windows Defender");
+            println!("\nA scan looks at structure only. It does not look for viruses yet.");
+        }
+    }
+    Ok(())
+}
+
+fn print_report(report: &loop_security::Report, json: bool) {
+    let code = report.verdict.exit_code();
+    if json {
+        println!("{}", report.to_json());
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    println!("name     {}", report.name);
+    println!("path     {}", report.path);
+    println!("size     {} bytes", report.size);
+    println!("sha256   {}", report.sha256);
+    println!("kind     {} ({})", report.kind_name, report.mime);
+    println!("verdict  {}", report.verdict.as_str());
+    println!("         {}", report.verdict.sentence());
+
+    if !report.findings.is_empty() {
+        println!("\nfindings");
+        for finding in &report.findings {
+            println!("  [{:<8}] {}", finding.severity.as_str(), finding.title);
+            println!("             {}", finding.detail);
+        }
+    }
+
+    println!("\nchecks");
+    for check in &report.checks {
+        let state = match check.state {
+            loop_security::CheckState::Pass => "pass",
+            loop_security::CheckState::Fail => "FAIL",
+            loop_security::CheckState::Note => "note",
+            loop_security::CheckState::Skipped => "skip",
+        };
+        println!("  {:<5} {:<18} {}", state, check.name, check.detail);
+    }
+
+    println!("\nengines");
+    if report.engines.is_empty() {
+        println!("  ran      none");
+    } else {
+        println!("  ran      {}", report.engines.join(", "));
+    }
+    for engine in &report.not_scanned {
+        println!("  not run  {engine}");
+    }
+    if report.engines.is_empty() {
+        println!("\nNo virus engine ran. This file is NOT virus-scanned.");
+    }
+    if report.needs_attention() {
+        println!("Look at this file before you open it.");
+    }
+
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
 
 async fn tool(root: Option<PathBuf>, yes: bool, action: ToolAction) -> Result<()> {

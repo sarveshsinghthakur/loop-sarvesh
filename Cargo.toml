@@ -7,6 +7,7 @@ members = [
     "crates/loop-agent",
     "crates/loop-tools",
     "crates/loop-download",
+    "crates/loop-security",
     "crates/loop-cli",
 ]
 
@@ -45,6 +46,7 @@ loop-providers = { path = "crates/loop-providers" }
 loop-agent = { path = "crates/loop-agent" }
 loop-tools = { path = "crates/loop-tools" }
 loop-download = { path = "crates/loop-download" }
+loop-security = { path = "crates/loop-security" }
 
 [profile.release]
 lto = "thin"

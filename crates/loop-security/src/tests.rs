@@ -1,0 +1,174 @@
+//! Tests use small synthetic files. No test claims a real scan result.
+
+use super::*;
+use filetype::{double_extension, extension_conflicts, sniff, FileKind};
+
+fn pe_bytes() -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(b"MZ");
+    v.resize(0x3c, 0);
+    v.extend_from_slice(&0x80u32.to_le_bytes());
+    v.resize(0x80, 0);
+    v.extend_from_slice(b"PE\0\0");
+    v.resize(0x200, 0);
+    v
+}
+
+fn png_bytes(complete: bool) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    v.extend_from_slice(&[0, 0, 0, 13]);
+    v.extend_from_slice(b"IHDR");
+    v.extend_from_slice(&[0u8; 17]);
+    if complete {
+        v.extend_from_slice(&[0, 0, 0, 0]);
+        v.extend_from_slice(b"IEND");
+        v.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+    }
+    v
+}
+
+fn pdf_bytes(complete: bool) -> Vec<u8> {
+    let mut v = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\nstartxref\n0\n".to_vec();
+    if complete {
+        v.extend_from_slice(b"%%EOF\n");
+    }
+    v
+}
+
+fn zip_bytes(encrypted: bool, complete: bool) -> Vec<u8> {
+    let mut v = b"PK\x03\x04".to_vec();
+    v.extend_from_slice(&20u16.to_le_bytes()); // version
+    v.extend_from_slice(&(if encrypted { 1u16 } else { 0u16 }).to_le_bytes()); // flags
+    v.extend_from_slice(&[0u8; 22]);
+    v.extend_from_slice(b"hello");
+    if complete {
+        v.extend_from_slice(b"PK\x05\x06");
+        v.extend_from_slice(&[0u8; 18]);
+    }
+    v
+}
+
+#[test]
+fn reads_types_from_the_first_bytes() {
+    assert_eq!(sniff(&png_bytes(true)), FileKind::Png);
+    assert_eq!(sniff(&pdf_bytes(true)), FileKind::Pdf);
+    assert_eq!(sniff(&pe_bytes()), FileKind::Pe);
+    assert_eq!(sniff(b"just some words\n"), FileKind::Text);
+    assert_eq!(sniff(b"<!DOCTYPE html><html></html>"), FileKind::Html);
+    assert_eq!(sniff(&[0u8; 32]), FileKind::Unknown);
+}
+
+#[test]
+fn finds_extensions_that_do_not_match() {
+    assert!(extension_conflicts(FileKind::Pe, "pdf"));
+    assert!(extension_conflicts(FileKind::Png, "exe"));
+    assert!(!extension_conflicts(FileKind::Pdf, "pdf"));
+    assert!(!extension_conflicts(FileKind::Text, "log"));
+    // Plain text keeps a name that is not in the list.
+    assert!(!extension_conflicts(FileKind::Text, "xyz"));
+    assert_eq!(double_extension("invoice.pdf.exe"), Some("exe".into()));
+    assert_eq!(double_extension("notes.txt"), None);
+}
+
+#[test]
+fn a_text_file_is_partially_scanned_and_not_called_clean() {
+    let report = scan_bytes("notes.txt", b"hello rust\n").unwrap();
+    assert_eq!(report.kind, FileKind::Text);
+    assert_eq!(report.verdict, Verdict::PartiallyScanned);
+    assert_eq!(report.verdict.as_str(), "PARTIALLY_SCANNED");
+    assert!(report.findings.is_empty());
+    assert!(report.engines.is_empty());
+    assert!(!report.not_scanned.is_empty());
+    // The rule: no engine ran, so no clean result.
+    assert_ne!(report.verdict, Verdict::NoDetections);
+    assert!(!report.needs_attention());
+}
+
+#[test]
+fn a_program_named_pdf_is_suspicious() {
+    let report = scan_bytes("invoice.pdf", &pe_bytes()).unwrap();
+    assert_eq!(report.kind, FileKind::Pe);
+    assert_eq!(report.verdict, Verdict::Suspicious);
+    assert_eq!(report.verdict.exit_code(), 2);
+    assert!(report.needs_attention());
+    let hit = report
+        .findings
+        .iter()
+        .find(|f| f.id == "extension_mismatch")
+        .expect("a mismatch finding");
+    assert_eq!(hit.severity, Severity::High);
+}
+
+#[test]
+fn a_double_extension_is_suspicious() {
+    let report = scan_bytes("invoice.pdf.exe", &pe_bytes()).unwrap();
+    assert!(report.findings.iter().any(|f| f.id == "double_extension"));
+    assert_eq!(report.verdict, Verdict::Suspicious);
+}
+
+#[test]
+fn a_cut_off_png_is_corrupt() {
+    let report = scan_bytes("photo.png", &png_bytes(false)).unwrap();
+    assert_eq!(report.verdict, Verdict::CorruptOrMalformed);
+    assert_eq!(report.verdict.exit_code(), 4);
+}
+
+#[test]
+fn a_cut_off_pdf_is_corrupt() {
+    let report = scan_bytes("paper.pdf", &pdf_bytes(false)).unwrap();
+    assert_eq!(report.verdict, Verdict::CorruptOrMalformed);
+    assert_eq!(
+        scan_bytes("paper.pdf", &pdf_bytes(true)).unwrap().verdict,
+        Verdict::PartiallyScanned
+    );
+}
+
+#[test]
+fn a_complete_zip_and_a_locked_zip_differ() {
+    let open = scan_bytes("files.zip", &zip_bytes(false, true)).unwrap();
+    assert_eq!(open.verdict, Verdict::PartiallyScanned);
+    let locked = scan_bytes("files.zip", &zip_bytes(true, true)).unwrap();
+    assert_eq!(locked.verdict, Verdict::EncryptedOrUnscannable);
+}
+
+#[test]
+fn an_empty_file_is_corrupt() {
+    let report = scan_bytes("empty.bin", b"").unwrap();
+    assert_eq!(report.verdict, Verdict::CorruptOrMalformed);
+    assert!(report.findings.iter().any(|f| f.id == "empty_file"));
+}
+
+#[test]
+fn a_script_with_an_encoded_powershell_line_is_suspicious() {
+    let body = b"@echo off\npowershell -encodedcommand SQBFAFgA\n";
+    let report = scan_bytes("run.bat", body).unwrap();
+    assert_eq!(report.verdict, Verdict::Suspicious);
+    assert!(report.findings.iter().any(|f| f.id == "text_marker"));
+}
+
+#[test]
+fn the_hash_is_the_hash_of_the_whole_file() {
+    let report = scan_bytes("abc.txt", b"abc").unwrap();
+    assert_eq!(
+        report.sha256,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(report.size, 3);
+}
+
+#[test]
+fn the_json_report_holds_the_verdict_text() {
+    let report = scan_bytes("notes.txt", b"hello\n").unwrap();
+    let value: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+    assert_eq!(value["verdict"], "PARTIALLY_SCANNED");
+    assert_eq!(value["kind"], "text");
+    assert!(value["checks"].is_array());
+}
+
+#[test]
+fn a_big_file_keeps_the_first_and_last_bytes() {
+    let big = vec![b'a'; 400 * 1024];
+    let report = scan_bytes("big.txt", &big).unwrap();
+    assert_eq!(report.size, 400 * 1024);
+    assert_eq!(report.kind, FileKind::Text);
+}

@@ -912,6 +912,7 @@ dependencies = [
  "loop-core",
  "loop-download",
  "loop-providers",
+ "loop-security",
  "loop-storage",
  "loop-tools",
  "tokio",
@@ -954,6 +955,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "loop-security"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
