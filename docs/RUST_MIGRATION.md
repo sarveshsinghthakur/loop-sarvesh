@@ -173,7 +173,7 @@ Key columns already used by `loop-storage`:
 | `loop-agent` | work loop with a judge, round budget | 4 tests |
 | `loop-tools` | read, write, edit, list, mkdir, copy, move, delete, search, run a program; approval gate | 8 tests; ran `tool` commands by hand |
 | `loop-download` | URL checks, redirect checks, size limit, quarantine, SHA-256 | 12 tests; one real download from example.com |
-| `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, JSON report, verdict with exit code | 13 tests on synthetic files; real scans of a page, a text file and a fake program |
+| `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV engine, JSON report, verdict with exit code | 19 tests on synthetic files; real scans of a page, a text file and a fake program |
 | `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run`, `tool`, `download`, `security` | ran against a mock server and a temp folder |
 | `loop-gui`, `loop-dive`, tools, connectors | not started | — |
 
@@ -214,17 +214,23 @@ The scan looks at structure: the type from the first bytes, the name against
 those bytes, the end of the file, program headers, locked archives, and text
 hints such as an encoded PowerShell line. A text hint is a hint, not proof.
 
-No virus engine is connected yet. A report therefore never says that a file is
-safe. The verdict is `PARTIALLY_SCANNED` and the report lists the engines that
-did not run. `NO_DETECTIONS` is reserved for a scan where an engine ran.
+The scan also runs ClamAV when `clamscan` is on the PATH, or when
+`LOOP_CLAMAV` names the program. `loop-rs security status` shows which engine
+was found. An engine hit gives `MALICIOUS_DETECTED` and a `CRITICAL` finding
+with the signature name.
+
+A report never says that a file is safe unless an engine really ran and found
+nothing. Without an engine the verdict is `PARTIALLY_SCANNED`, and the report
+lists the engines that did not run. `NO_DETECTIONS` is reserved for a clean
+result from an engine. An engine that fails makes the verdict no better.
 
 ## 7. Next actions
 
-1. Connect a real malware engine (ClamAV first) so a clean scan can say
-   `NO_DETECTIONS`.
-2. Add tool calling inside the agent loop.
-3. Port the remaining CLI commands from `cli/ui/commands.py`.
-3. Add the Ratatui screen shell.
+1. Add the YARA and Windows Defender engines next to ClamAV.
+2. Add `security remediate` and a quarantine manifest.
+3. Add tool calling inside the agent loop.
+4. Port the remaining CLI commands from `cli/ui/commands.py`.
+5. Add the Ratatui screen shell.
 4. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
 5. Add Loop-Dive as a small always-on-top window.

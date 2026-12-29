@@ -604,7 +604,7 @@ fn quarantine_dir(paths: &LoopPaths) -> PathBuf {
 async fn security(action: SecurityAction, paths: &LoopPaths) -> Result<()> {
     match action {
         SecurityAction::ScanFile { path, json } => {
-            let report = loop_security::scan_file(&path)?;
+            let report = loop_security::scan_file_auto(&path)?;
             print_report(&report, json);
         }
         SecurityAction::ScanUrl {
@@ -623,8 +623,12 @@ async fn security(action: SecurityAction, paths: &LoopPaths) -> Result<()> {
             let downloader = loop_download::Downloader::new(policy)?;
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let got = downloader.fetch(&url, &dir, &cancel).await?;
-            let report = loop_security::scan_file_as(&got.path, &got.file_name)?
-                .from_source(&got.source_url, &got.final_url);
+            let report = loop_security::scan_file_with(
+                &got.path,
+                &got.file_name,
+                &loop_security::detected_engines(),
+            )?
+            .from_source(&got.source_url, &got.final_url);
             if report.sha256 != got.sha256 {
                 eprintln!("warning: the hash changed between the download and the scan");
             }
@@ -637,10 +641,25 @@ async fn security(action: SecurityAction, paths: &LoopPaths) -> Result<()> {
             print_report(&report, json);
         }
         SecurityAction::Status => {
-            println!("engines   none configured");
+            let engines = loop_security::detected_engines();
+            if engines.is_empty() {
+                println!("engines   none found");
+            } else {
+                for engine in &engines {
+                    let place = engine
+                        .program()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "-".into());
+                    println!("engines   {} at {place}", engine.name());
+                }
+            }
             println!("checks    type from bytes, name against bytes, file end, headers, locked archives, text hints");
-            println!("not run   ClamAV, YARA rules, Windows Defender");
-            println!("\nA scan looks at structure only. It does not look for viruses yet.");
+            if engines.is_empty() {
+                println!("not run   ClamAV, YARA rules, Windows Defender");
+                println!("\nNo virus engine ran. Install ClamAV, or set LOOP_CLAMAV to clamscan.");
+            } else {
+                println!("not run   YARA rules, Windows Defender");
+            }
         }
     }
     Ok(())

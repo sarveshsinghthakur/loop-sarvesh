@@ -1,7 +1,24 @@
 //! Tests use small synthetic files. No test claims a real scan result.
 
 use super::*;
+use engine::{parse_clamscan, ClamAv, Engine, EngineOutcome};
 use filetype::{double_extension, extension_conflicts, sniff, FileKind};
+use std::path::Path;
+
+/// A stub engine. It never starts a program.
+struct Stub {
+    name: &'static str,
+    outcome: EngineOutcome,
+}
+
+impl Engine for Stub {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn scan(&self, _path: &Path) -> EngineOutcome {
+        self.outcome.clone()
+    }
+}
 
 fn pe_bytes() -> Vec<u8> {
     let mut v = Vec::new();
@@ -163,6 +180,87 @@ fn the_json_report_holds_the_verdict_text() {
     assert_eq!(value["verdict"], "PARTIALLY_SCANNED");
     assert_eq!(value["kind"], "text");
     assert!(value["checks"].is_array());
+}
+
+#[test]
+fn clamscan_output_becomes_a_result() {
+    assert_eq!(
+        parse_clamscan(Some(0), "/tmp/a.txt: OK\n", ""),
+        EngineOutcome::Clean
+    );
+    assert_eq!(
+        parse_clamscan(Some(1), "/tmp/e.com: Win.Test.EICAR_HDB-1 FOUND\n", ""),
+        EngineOutcome::Found("Win.Test.EICAR_HDB-1".into())
+    );
+    match parse_clamscan(Some(2), "", "Can't open file\n") {
+        EngineOutcome::Failed(text) => assert!(text.contains("exit code 2")),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    match parse_clamscan(None, "", "") {
+        EngineOutcome::Failed(text) => assert!(text.contains("without a code")),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_clamav_program_is_not_run() {
+    let engine = ClamAv::at(Path::new("no-such-folder/no-such-clamscan"));
+    match engine.scan(Path::new("anything.txt")) {
+        EngineOutcome::Failed(text) => assert!(text.contains("ClamAV")),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_clean_engine_gives_no_detections() {
+    let mut report = scan_bytes("notes.txt", b"hello rust\n").unwrap();
+    let engines: Vec<Box<dyn Engine>> = vec![Box::new(Stub {
+        name: "StubAV",
+        outcome: EngineOutcome::Clean,
+    })];
+    run_engines(&mut report, Path::new("notes.txt"), &engines);
+    assert_eq!(report.verdict, Verdict::NoDetections);
+    assert_eq!(report.verdict.exit_code(), 0);
+    assert_eq!(report.engines, vec!["StubAV".to_string()]);
+    assert!(!report.not_scanned.iter().any(|l| l.starts_with("ClamAV")));
+}
+
+#[test]
+fn an_engine_hit_is_malware() {
+    let mut report = scan_bytes("notes.txt", b"hello rust\n").unwrap();
+    let engines: Vec<Box<dyn Engine>> = vec![Box::new(Stub {
+        name: "StubAV",
+        outcome: EngineOutcome::Found("Test.Signature".into()),
+    })];
+    run_engines(&mut report, Path::new("notes.txt"), &engines);
+    assert_eq!(report.verdict, Verdict::MaliciousDetected);
+    assert_eq!(report.verdict.exit_code(), 3);
+    assert!(report.findings.iter().any(|f| f.id == "engine_detection"));
+}
+
+#[test]
+fn an_engine_that_fails_keeps_partially_scanned() {
+    let mut report = scan_bytes("notes.txt", b"hello rust\n").unwrap();
+    let engines: Vec<Box<dyn Engine>> = vec![Box::new(Stub {
+        name: "StubAV",
+        outcome: EngineOutcome::Failed("StubAV: broken".into()),
+    })];
+    run_engines(&mut report, Path::new("notes.txt"), &engines);
+    assert_eq!(report.verdict, Verdict::PartiallyScanned);
+    assert!(report.engines.is_empty());
+    assert!(report.not_scanned.iter().any(|l| l.contains("broken")));
+}
+
+#[test]
+fn an_engine_finding_does_not_hide_a_bad_structure() {
+    let mut report = scan_bytes("invoice.pdf", &pe_bytes()).unwrap();
+    assert_eq!(report.verdict, Verdict::Suspicious);
+    let engines: Vec<Box<dyn Engine>> = vec![Box::new(Stub {
+        name: "StubAV",
+        outcome: EngineOutcome::Clean,
+    })];
+    run_engines(&mut report, Path::new("invoice.pdf"), &engines);
+    assert_eq!(report.verdict, Verdict::Suspicious);
 }
 
 #[test]

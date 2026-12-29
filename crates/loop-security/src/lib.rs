@@ -1,15 +1,17 @@
 //! Scan a file and report what it is, in plain terms.
 //!
 //! The scanner reads the first and last bytes of the file and checks its
-//! structure. It does not look for malware yet: no engine is installed, so a
-//! report never says that a file is safe. The verdict `PARTIALLY_SCANNED`
-//! states exactly that.
+//! structure. It also runs the malware engines that are installed, when there
+//! are some. A report says `NO_DETECTIONS` only when an engine really ran and
+//! found nothing. Without an engine the verdict is `PARTIALLY_SCANNED`.
 //!
 //! The scanner never changes the file it reads.
 
+pub mod engine;
 pub mod filetype;
 
 use chrono::Utc;
+use engine::{Engine, EngineOutcome};
 use filetype::{EndCheck, FileKind};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -213,6 +215,113 @@ pub fn scan_file_as(path: &Path, name: &str) -> Result<Report, ScanError> {
         name.to_string(),
         sample,
     ))
+}
+
+/// Scan one file with every engine that is installed on this computer.
+pub fn scan_file_auto(path: &Path) -> Result<Report, ScanError> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    scan_file_with(path, &name, &detected_engines())
+}
+
+/// The engines that are installed on this computer. Empty means none.
+pub fn detected_engines() -> Vec<Box<dyn Engine>> {
+    let mut list: Vec<Box<dyn Engine>> = Vec::new();
+    if let Some(clam) = engine::ClamAv::detect() {
+        list.push(Box::new(clam));
+    }
+    list
+}
+
+/// Scan one file with the engines in `engines`, and check the name `name`.
+pub fn scan_file_with(
+    path: &Path,
+    name: &str,
+    engines: &[Box<dyn Engine>],
+) -> Result<Report, ScanError> {
+    let mut report = scan_file_as(path, name)?;
+    run_engines(&mut report, path, engines);
+    Ok(report)
+}
+
+/// Run the engines and fold their results into the report.
+fn run_engines(report: &mut Report, path: &Path, engines: &[Box<dyn Engine>]) {
+    if engines.is_empty() {
+        // No engine is installed, so the report keeps its honest note.
+        return;
+    }
+    report
+        .not_scanned
+        .retain(|line| !line.starts_with("ClamAV"));
+    for item in engines {
+        let engine_name = item.name().to_string();
+        let check_name = format!("engine {engine_name}");
+        match item.scan(path) {
+            EngineOutcome::Clean => {
+                report.engines.push(engine_name);
+                report
+                    .checks
+                    .push(check(&check_name, CheckState::Pass, "no known malware"));
+            }
+            EngineOutcome::Found(signature) => {
+                report.engines.push(engine_name.clone());
+                report.findings.push(finding(
+                    "engine_detection",
+                    Severity::Critical,
+                    "a malware engine found known malware",
+                    format!("{engine_name} found \"{signature}\" in this file."),
+                ));
+                report.checks.push(check(
+                    &check_name,
+                    CheckState::Fail,
+                    format!("found {signature}"),
+                ));
+            }
+            EngineOutcome::Failed(reason) => {
+                report.not_scanned.push(reason.clone());
+                report
+                    .checks
+                    .push(check(&check_name, CheckState::Skipped, reason));
+            }
+        }
+    }
+
+    if let Some(summary) = report
+        .checks
+        .iter_mut()
+        .find(|c| c.name == "malware engines")
+    {
+        summary.state = if report.engines.is_empty() {
+            CheckState::Note
+        } else {
+            CheckState::Pass
+        };
+        summary.detail = if report.engines.is_empty() {
+            "no engine ran".to_string()
+        } else {
+            format!("{} engine(s) ran", report.engines.len())
+        };
+    }
+
+    report.verdict = final_verdict(report);
+}
+
+/// An engine can only make the verdict better or worse, never weaker.
+fn final_verdict(report: &Report) -> Verdict {
+    if report
+        .findings
+        .iter()
+        .any(|f| f.severity == Severity::Critical)
+    {
+        Verdict::MaliciousDetected
+    } else if report.verdict == Verdict::PartiallyScanned && !report.engines.is_empty() {
+        Verdict::NoDetections
+    } else {
+        report.verdict
+    }
 }
 
 /// Scan bytes that are already in memory. Used by tests and the GUI.
@@ -446,10 +555,10 @@ fn analyse(path: String, name: String, sample: Sample) -> Report {
         ));
     }
 
-    // 9. Malware engines. None exists yet, and the report says so.
+    // 9. Malware engines. Without an engine the report says so.
     let engines: Vec<String> = Vec::new();
     let not_scanned: Vec<String> = vec![
-        "ClamAV: not connected yet".into(),
+        "ClamAV: not found (install clamscan or set LOOP_CLAMAV)".into(),
         "YARA rules: not connected yet".into(),
         "Windows Defender: not connected yet".into(),
     ];
@@ -461,7 +570,7 @@ fn analyse(path: String, name: String, sample: Sample) -> Report {
             CheckState::Pass
         },
         if engines.is_empty() {
-            "no engine is configured".into()
+            "no engine is configured".to_string()
         } else {
             format!("{} engine(s) ran", engines.len())
         },
