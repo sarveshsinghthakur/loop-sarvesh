@@ -176,7 +176,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     later("stop", "", "Stop the answer", "Session", &[]),
     later("copy", "[last]", "Copy text", "Session", &["yank"]),
-    later("sidebar", "[on|off]", "Show the sidebar", "Settings", &[]),
+    ready("sidebar", "[on|off]", "Show the sidebar", "Settings", &[]),
     later("theme", "[dark|light]", "Switch the theme", "Settings", &[]),
     later("compact", "", "Toggle the compact layout", "Settings", &[]),
     ready(

@@ -68,12 +68,16 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     draw_header(frame, app, rows[0]);
 
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(32), Constraint::Min(20)])
-        .split(rows[1]);
-    draw_sidebar(frame, app, columns[0]);
-    draw_chat(frame, app, columns[1]);
+    if app.show_sidebar {
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(32), Constraint::Min(20)])
+            .split(rows[1]);
+        draw_sidebar(frame, app, columns[0]);
+        draw_chat(frame, app, columns[1]);
+    } else {
+        draw_chat(frame, app, rows[1]);
+    }
     draw_input(frame, app, rows[2]);
     draw_status(frame, app, rows[3]);
 

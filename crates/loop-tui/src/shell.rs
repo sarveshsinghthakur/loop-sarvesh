@@ -67,6 +67,8 @@ pub struct App {
     pub answer: String,
     /// True when a model is connected, so Enter can send.
     pub connected: bool,
+    /// Show the sessions sidebar in the TUI.
+    pub show_sidebar: bool,
 }
 
 impl App {
@@ -84,6 +86,7 @@ impl App {
             sending: false,
             answer: String::new(),
             connected: false,
+            show_sidebar: true,
         }
     }
 
@@ -196,6 +199,20 @@ impl App {
                 self.lines.push(Line {
                     who: "note".into(),
                     text: "screen cleared".into(),
+                });
+            }
+            "sidebar" => {
+                let arg = args.trim().to_ascii_lowercase();
+                if arg == "off" {
+                    self.show_sidebar = false;
+                } else if arg == "on" {
+                    self.show_sidebar = true;
+                } else {
+                    self.show_sidebar = !self.show_sidebar;
+                }
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!("sidebar  {}", if self.show_sidebar { "on" } else { "off" }),
                 });
             }
             "exit" => {
