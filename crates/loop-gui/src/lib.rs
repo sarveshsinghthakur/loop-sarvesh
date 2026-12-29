@@ -61,6 +61,7 @@ pub struct App {
     pub rename_title: String,
     pub rename_rx: Option<Receiver<Result<(), String>>>,
     pub delete_rx: Option<Receiver<Result<(), String>>>,
+    pub history_filter: String,
     pub db_path: Option<PathBuf>,
     pub connected: bool,
     pub sending: bool,
@@ -473,8 +474,13 @@ impl App {
     fn draw_history(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("history_list").show(ui, |ui| {
             ui.heading("Sessions");
+            ui.text_edit_singleline(&mut self.history_filter);
+            let filter = self.history_filter.to_ascii_lowercase();
             let mut clicked = None;
             for (id, title) in &self.conversations {
+                if !filter.is_empty() && !title.to_ascii_lowercase().contains(&filter) {
+                    continue;
+                }
                 let selected = self.selected_conversation.as_deref() == Some(id.as_str());
                 if ui.selectable_label(selected, title).clicked() {
                     clicked = Some(id.clone());
