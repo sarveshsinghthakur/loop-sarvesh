@@ -278,6 +278,20 @@ impl Store {
     }
 
     /// Add one message to a chat. Returns its id.
+    pub async fn delete_conversation(&self, id: &str) -> Result<()> {
+        sqlx::query("delete from messages where conversation_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LoopError::Storage(e.to_string()))?;
+        sqlx::query("delete from conversations where id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LoopError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     pub async fn set_conversation_title(&self, id: &str, title: &str) -> Result<()> {
         sqlx::query("update conversations set title = ? where id = ?")
             .bind(title)

@@ -60,6 +60,7 @@ pub struct App {
     pub scan_rx: Option<Receiver<String>>,
     pub rename_title: String,
     pub rename_rx: Option<Receiver<Result<(), String>>>,
+    pub delete_rx: Option<Receiver<Result<(), String>>>,
     pub db_path: Option<PathBuf>,
     pub connected: bool,
     pub sending: bool,
@@ -76,6 +77,7 @@ impl eframe::App for App {
         self.drain_settings();
         self.drain_scan();
         self.drain_rename();
+        self.drain_delete();
         self.handle_palette_keys(ui);
 
         egui::Panel::top("header").show(ui, |ui| {
@@ -316,6 +318,24 @@ impl App {
         }
     }
 
+    fn drain_delete(&mut self) {
+        if let Some(rx) = &self.delete_rx {
+            if let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(()) => {
+                        self.status = "Deleted.".to_string();
+                        if let Some(id) = self.selected_conversation.take() {
+                            self.conversations.retain(|(cid, _)| cid != &id);
+                            self.conversation_messages.clear();
+                        }
+                    }
+                    Err(e) => self.status = format!("delete failed: {e}"),
+                }
+                self.delete_rx = None;
+            }
+        }
+    }
+
     fn drain_rename(&mut self) {
         if let Some(rx) = &self.rename_rx {
             if let Ok(res) = rx.try_recv() {
@@ -475,6 +495,7 @@ impl App {
                     && self.rename_rx.is_none()
                 {
                     let title = self.rename_title.trim().to_string();
+                    let id = id.clone();
                     let db = self.db_path.clone();
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.rename_rx = Some(rx);
@@ -494,6 +515,28 @@ impl App {
                         let _ = tx.send(res);
                     });
                     self.status = "Renaming...".to_string();
+                }
+                if ui.button("Delete").clicked() && self.delete_rx.is_none() {
+                    let id = id.clone();
+                    let db = self.db_path.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.delete_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let res = (|| -> Result<(), String> {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| e.to_string())?;
+                            rt.block_on(async {
+                                let store = Store::open_rw(db.as_ref().unwrap())
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                store.delete_conversation(&id).await.map_err(|e| e.to_string())
+                            })
+                        })();
+                        let _ = tx.send(res);
+                    });
+                    self.status = "Deleting...".to_string();
                 }
             }
         });
