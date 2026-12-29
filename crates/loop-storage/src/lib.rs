@@ -7,16 +7,47 @@
 use loop_core::{Conversation, LoopError, Message, Provider, Result, Role};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
+
+/// A full provider row, including the fields needed to make a request.
+#[derive(Debug, Clone)]
+pub struct ProviderRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub api_format: String,
+    pub auth_method: String,
+    pub auth_header: String,
+    pub default_model: String,
+    pub fallback_model: String,
+    pub headers: BTreeMap<String, String>,
+    pub timeout_s: i64,
+    pub temperature: f64,
+    pub max_tokens: i64,
+    pub is_local: bool,
+    pub enabled: bool,
+}
 
 pub struct Store {
     pool: SqlitePool,
 }
 
 impl Store {
-    /// Open an existing database. The file must be there.
+    /// Open an existing database for reading. The file must be there.
     pub async fn open(path: &Path) -> Result<Self> {
+        Self::connect(path, true).await
+    }
+
+    /// Open the database for reading and writing. Use this only for new rows
+    /// that the Rust app owns (chats it started).
+    pub async fn open_rw(path: &Path) -> Result<Self> {
+        Self::connect(path, false).await
+    }
+
+    async fn connect(path: &Path, read_only: bool) -> Result<Self> {
         if !path.exists() {
             return Err(LoopError::NotFound(format!(
                 "database not found: {}",
@@ -25,7 +56,7 @@ impl Store {
         }
         let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
             .map_err(|e| LoopError::Storage(e.to_string()))?
-            .read_only(true)
+            .read_only(read_only)
             .create_if_missing(false);
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
@@ -138,6 +169,123 @@ impl Store {
         Ok(row.map(|r| r.get::<String, _>("value")))
     }
 
+    /// Full provider row, for making real requests.
+    pub async fn get_provider(&self, id: &str) -> Result<ProviderRow> {
+        let row = sqlx::query(
+            "select id, name, kind, base_url, api_format, auth_method, auth_header,
+                    default_model, fallback_model, headers, timeout_s, temperature,
+                    max_tokens, is_local, enabled
+             from providers where id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| LoopError::Storage(e.to_string()))?
+        .ok_or_else(|| LoopError::NotFound(format!("provider {id}")))?;
+
+        let raw_headers: Option<String> = row.get("headers");
+        let headers = raw_headers
+            .and_then(|h| serde_json::from_str::<BTreeMap<String, String>>(&h).ok())
+            .unwrap_or_default();
+
+        Ok(ProviderRow {
+            id: row.get("id"),
+            name: row.get("name"),
+            kind: row.get("kind"),
+            base_url: row.try_get("base_url").unwrap_or_default(),
+            api_format: row.try_get("api_format").unwrap_or_default(),
+            auth_method: row.try_get("auth_method").unwrap_or_default(),
+            auth_header: row.try_get("auth_header").unwrap_or_default(),
+            default_model: row.try_get("default_model").unwrap_or_default(),
+            fallback_model: row.try_get("fallback_model").unwrap_or_default(),
+            headers,
+            timeout_s: row.try_get("timeout_s").unwrap_or(120),
+            temperature: row.try_get("temperature").unwrap_or(0.7),
+            max_tokens: row.try_get("max_tokens").unwrap_or(4096),
+            is_local: row
+                .try_get::<i64, _>("is_local")
+                .map(|v| v != 0)
+                .unwrap_or(false),
+            enabled: row
+                .try_get::<i64, _>("enabled")
+                .map(|v| v != 0)
+                .unwrap_or(true),
+        })
+    }
+
+    /// The first enabled provider, used when the user names none.
+    pub async fn default_provider(&self) -> Result<ProviderRow> {
+        let id: Option<String> = sqlx::query_scalar(
+            "select id from providers where enabled = 1 order by is_local asc, name asc limit 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| LoopError::Storage(e.to_string()))?;
+        match id {
+            Some(id) => self.get_provider(&id).await,
+            None => Err(LoopError::NotFound("no enabled provider".into())),
+        }
+    }
+
+    /// Start a new chat. Returns its id.
+    pub async fn create_conversation(
+        &self,
+        title: &str,
+        agent: &str,
+        model: &str,
+        provider_id: Option<&str>,
+    ) -> Result<String> {
+        let id = new_id();
+        let now = timestamp();
+        sqlx::query(
+            "insert into conversations (id, title, agent, provider_id, model, archived, created_at, updated_at)
+             values (?, ?, ?, ?, ?, 0, ?, ?)",
+        )
+        .bind(&id)
+        .bind(title)
+        .bind(agent)
+        .bind(provider_id)
+        .bind(model)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LoopError::Storage(e.to_string()))?;
+        Ok(id)
+    }
+
+    /// Add one message to a chat. Returns its id.
+    pub async fn append_message(
+        &self,
+        conversation_id: &str,
+        role: Role,
+        content: &str,
+        model: Option<&str>,
+    ) -> Result<String> {
+        let id = new_id();
+        let now = timestamp();
+        sqlx::query(
+            "insert into messages (id, conversation_id, role, content, model, created_at)
+             values (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(conversation_id)
+        .bind(role.as_str())
+        .bind(content)
+        .bind(model)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| LoopError::Storage(e.to_string()))?;
+        sqlx::query("update conversations set updated_at = ? where id = ?")
+            .bind(&now)
+            .bind(conversation_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LoopError::Storage(e.to_string()))?;
+        Ok(id)
+    }
+
     pub async fn counts(&self) -> Result<(i64, i64, i64)> {
         let conversations: i64 = sqlx::query_scalar("select count(*) from conversations")
             .fetch_one(&self.pool)
@@ -155,6 +303,7 @@ impl Store {
     }
 
     /// Build a small database with the same column layout, for tests.
+    #[allow(clippy::too_many_lines)]
     pub async fn open_for_tests() -> Result<Self> {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -164,7 +313,7 @@ impl Store {
         for sql in [
             "create table conversations (id varchar(32) primary key, title varchar(300), agent varchar(60), provider_id varchar(32), model varchar(200), archived boolean, created_at datetime, updated_at datetime)",
             "create table messages (id varchar(32) primary key, conversation_id varchar(32), role varchar(20), content text, model varchar(200), agent varchar(60), tool_calls json, attachments json, created_at datetime)",
-            "create table providers (id varchar(32) primary key, name varchar(120), kind varchar(40), default_model varchar(200), is_local boolean, enabled boolean, last_status varchar(40))",
+            "create table providers (id varchar(32) primary key, name varchar(120), kind varchar(40), base_url varchar(500), api_format varchar(40), auth_method varchar(40), auth_header varchar(120), default_model varchar(200), fallback_model varchar(200), headers json, timeout_s integer, temperature real, max_tokens integer, is_local boolean, enabled boolean, last_status varchar(40))",
             "create table settings (key varchar(120) primary key, value json)",
         ] {
             sqlx::query(sql)
@@ -176,9 +325,48 @@ impl Store {
     }
 }
 
+fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Store timestamps the same way the Python app does: local-naive text.
+fn timestamp() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%d %H:%M:%S%.6f")
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn writes_a_new_chat_and_its_messages() {
+        let store = Store::open_for_tests().await.unwrap();
+        let chat = store
+            .create_conversation("Rust chat", "assistant", "test-model", None)
+            .await
+            .unwrap();
+        assert_eq!(chat.len(), 32);
+
+        store
+            .append_message(&chat, Role::User, "hello", None)
+            .await
+            .unwrap();
+        store
+            .append_message(&chat, Role::Assistant, "hi", Some("test-model"))
+            .await
+            .unwrap();
+
+        let chats = store.list_conversations(5).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].title.as_deref(), Some("Rust chat"));
+
+        let messages = store.list_messages(&chat).await.unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[1].model.as_deref(), Some("test-model"));
+    }
 
     #[tokio::test]
     async fn reads_conversations_and_messages() {

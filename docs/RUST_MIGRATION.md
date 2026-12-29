@@ -163,12 +163,38 @@ Key columns already used by `loop-storage`:
 
 `scripts/audit_db.py` prints this schema again at any time.
 
-## 6. Next actions
+## 6. What the Rust port does today
 
-1. Install the Rust toolchain (needs user approval).
-2. Create `cargo` workspace and `loop-core` with shared types and events.
-3. Add `loop-storage` that opens the existing SQLite file and reads real data.
-4. Build `loop-cli` with `loop --version`, `loop chat`, `loop models` first,
-   then move each slash command from `cli/ui/commands.py`.
-5. Port screens in this order: chat, history, models, settings, connectors,
+| Crates | State | Proof |
+|---|---|---|
+| `loop-core` | done for now | `cargo test -p loop-core` |
+| `loop-storage` | reads the live DB, writes new chats | 2 tests; `loop-rs doctor` on the real file |
+| `loop-providers` | openai, anthropic, gemini; stream and non-stream; retry; key redaction | 12 tests against a local mock server |
+| `loop-agent` | work loop with a judge, round budget | 4 tests |
+| `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat`, `agent run` | ran against a mock server |
+| `loop-gui`, `loop-dive`, tools, connectors | not started | — |
+
+`loop-rs chat` streams the answer. Add `--save` to keep the chat in the
+`conversations` and `messages` tables. The API key comes from `--api-key` or
+the `LOOP_API_KEY` environment variable; it is never written to disk.
+
+`loop-rs agent run` answers, then asks a judge model for `DONE` or
+`CONTINUE: <what is left>`. It stops after `--rounds` (default 4) and exits
+with code 2 when the work is not done.
+
+What is still not ported: file and shell tools, the approval gate, the other
+20 commands of the Python CLI, all 22 GUI screens, connectors and Loop-Dive.
+The Python app is still the product.
+
+## 7. Next actions
+
+1. Add a tool registry (file read and write, shell) with an approval gate.
+2. Port the remaining CLI commands from `cli/ui/commands.py`.
+3. Add the Ratatui screen shell.
+4. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
+5. Add Loop-Dive as a small always-on-top window.
+
+The Python backend stays the running product until the Rust CLI and GUI pass
+parity tests. Decommissioning is the last step, not the first.
+

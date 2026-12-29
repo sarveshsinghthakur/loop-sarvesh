@@ -1,15 +1,21 @@
 //! `loop-rs` — Rust CLI for LOOP.
 //!
-//! First commands read the existing SQLite database that the Python app made:
+//! Commands:
 //!   loop-rs doctor
 //!   loop-rs history --limit 10
 //!   loop-rs models
+//!   loop-rs chat "explain this file"
+//!   loop-rs agent run "fix the failing test"
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use loop_core::LoopPaths;
-use loop_storage::Store;
-use std::path::PathBuf;
+use loop_agent::{Chat, Config as AgentConfig, Engine};
+use loop_core::{LoopPaths, Role};
+use loop_providers::{Client, ProviderConfig};
+use loop_storage::{ProviderRow, Store};
+use std::io::{stdout, Write};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -34,6 +40,59 @@ enum Command {
     },
     /// List configured AI providers.
     Models,
+    /// Show one provider without its secret.
+    Provider {
+        /// Provider id. Defaults to the first enabled provider.
+        id: Option<String>,
+    },
+    /// Chat with a provider. Streams the answer to the terminal.
+    Chat {
+        /// The message. Leave it out to type messages one by one.
+        prompt: Vec<String>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Continue an existing conversation and save to it.
+        #[arg(long)]
+        conversation: Option<String>,
+        /// Save the chat in the database.
+        #[arg(long)]
+        save: bool,
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Use this URL instead of a saved provider.
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long, default_value = "openai")]
+        kind: String,
+    },
+    /// Run a task and re-check it until the judge says DONE.
+    Agent {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AgentAction {
+    /// Run the work loop for one task.
+    Run {
+        task: Vec<String>,
+        /// Maximum worker turns.
+        #[arg(long, default_value_t = 4)]
+        rounds: u32,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long, default_value = "openai")]
+        kind: String,
+    },
 }
 
 #[tokio::main]
@@ -52,6 +111,57 @@ async fn main() -> Result<()> {
         Command::Doctor => doctor(&paths, &db_path).await?,
         Command::History { limit } => history(&db_path, limit).await?,
         Command::Models => models(&db_path).await?,
+        Command::Provider { id } => provider(&db_path, id.as_deref()).await?,
+        Command::Chat {
+            prompt,
+            provider,
+            model,
+            conversation,
+            save,
+            api_key,
+            base_url,
+            kind,
+        } => {
+            chat(
+                &db_path,
+                ChatOptions {
+                    prompt: prompt.join(" "),
+                    provider,
+                    model,
+                    conversation,
+                    save,
+                    api_key,
+                    base_url,
+                    kind,
+                },
+            )
+            .await?;
+        }
+        Command::Agent { action } => match action {
+            AgentAction::Run {
+                task,
+                rounds,
+                provider,
+                model,
+                api_key,
+                base_url,
+                kind,
+            } => {
+                agent_run(
+                    &db_path,
+                    AgentOptions {
+                        task: task.join(" "),
+                        rounds,
+                        provider,
+                        model,
+                        api_key,
+                        base_url,
+                        kind,
+                    },
+                )
+                .await?;
+            }
+        },
     }
     Ok(())
 }
@@ -92,7 +202,7 @@ async fn models(db_path: &std::path::Path) -> Result<()> {
     let store = Store::open(db_path).await?;
     let providers = store.list_providers().await?;
     if providers.is_empty() {
-        println!("No providers configured. Add one with `loop` (Python app) or later in loop-rs.");
+        println!("No providers configured. Add one with `loop` (Python app).");
         return Ok(());
     }
     for p in providers {
@@ -101,4 +211,278 @@ async fn models(db_path: &std::path::Path) -> Result<()> {
         println!("{state}  {:<24}  {:<14}  {}", p.name, p.kind, model);
     }
     Ok(())
+}
+
+async fn provider(db_path: &std::path::Path, id: Option<&str>) -> Result<()> {
+    let store = Store::open(db_path).await?;
+    let row = match id {
+        Some(id) => store.get_provider(id).await?,
+        None => store.default_provider().await?,
+    };
+    let cfg = from_row(&row);
+    println!("id         {}", cfg.id);
+    println!("name       {}", cfg.name);
+    println!("kind       {}", cfg.kind);
+    println!("format     {}", cfg.api_format.as_str());
+    println!("base_url   {}", cfg.base_url);
+    println!("auth       {}", cfg.auth_method);
+    println!("model      {}", cfg.default_model);
+    println!("timeout    {} s", cfg.timeout_s);
+    println!("max_tokens {}", cfg.max_tokens);
+    println!("key set    {}", std::env::var("LOOP_API_KEY").is_ok());
+    Ok(())
+}
+
+struct ChatOptions {
+    prompt: String,
+    provider: Option<String>,
+    model: Option<String>,
+    conversation: Option<String>,
+    save: bool,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    kind: String,
+}
+
+async fn chat(db_path: &Path, options: ChatOptions) -> Result<()> {
+    let store = if options.save || options.conversation.is_some() {
+        Some(Store::open_rw(db_path).await?)
+    } else {
+        None
+    };
+    let client = build_client(
+        db_path,
+        options.provider.as_deref(),
+        options.base_url.as_deref(),
+        &options.kind,
+        options.api_key.as_deref(),
+        options.model.as_deref(),
+    )
+    .await?;
+    let model = client.config().model_or(options.model.as_deref());
+    if model.is_empty() {
+        bail!("no model: set default_model on the provider or pass --model");
+    }
+
+    let mut chat = Chat::new(
+        client,
+        Some(model.clone()),
+        "You are LOOP, a careful coding assistant. Answer briefly.",
+    );
+
+    let mut conversation_id = options.conversation;
+    if let Some(store) = &store {
+        if conversation_id.is_none() {
+            let id = store
+                .create_conversation("Rust chat", "assistant", &model, None)
+                .await?;
+            conversation_id = Some(id);
+        }
+    }
+
+    if !options.prompt.trim().is_empty() {
+        let prompt = options.prompt;
+        if let Some(store) = &store {
+            if let Some(id) = &conversation_id {
+                store
+                    .append_message(id, Role::User, &prompt, Some(&model))
+                    .await?;
+            }
+        }
+        let answer = stream_reply(&mut chat, &prompt).await?;
+        if let Some(store) = &store {
+            if let Some(id) = &conversation_id {
+                store
+                    .append_message(id, Role::Assistant, &answer, Some(&model))
+                    .await?;
+            }
+        }
+    } else {
+        repl(
+            &mut chat,
+            store.as_ref(),
+            conversation_id.as_deref(),
+            &model,
+        )
+        .await?;
+    }
+
+    if let Some(id) = conversation_id {
+        if store.is_some() {
+            println!("\n(saved to conversation {id})");
+        }
+    }
+    Ok(())
+}
+
+async fn repl(
+    chat: &mut Chat,
+    store: Option<&Store>,
+    conversation_id: Option<&str>,
+    model: &str,
+) -> Result<()> {
+    println!("Type a message. Press Ctrl+D or type /quit to stop.");
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        print!("\nyou> ");
+        stdout().flush()?;
+        let Some(line) = lines.next_line().await? else {
+            break;
+        };
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "/quit" || line == "/exit" {
+            break;
+        }
+        if let (Some(store), Some(id)) = (store, conversation_id) {
+            store
+                .append_message(id, Role::User, &line, Some(model))
+                .await?;
+        }
+        match stream_reply(chat, &line).await {
+            Ok(answer) => {
+                if let (Some(store), Some(id)) = (store, conversation_id) {
+                    store
+                        .append_message(id, Role::Assistant, &answer, Some(model))
+                        .await?;
+                }
+            }
+            Err(e) => println!("\nerror: {e}"),
+        }
+    }
+    Ok(())
+}
+
+async fn stream_reply(chat: &mut Chat, prompt: &str) -> Result<String> {
+    print!("\nloop> ");
+    stdout().flush()?;
+    let answer = chat
+        .send(prompt, |token| {
+            print!("{token}");
+            let _ = stdout().flush();
+        })
+        .await?;
+    println!();
+    Ok(answer)
+}
+
+struct AgentOptions {
+    task: String,
+    rounds: u32,
+    provider: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    kind: String,
+}
+
+async fn agent_run(db_path: &Path, options: AgentOptions) -> Result<()> {
+    if options.task.trim().is_empty() {
+        bail!("the task is empty");
+    }
+    let client = build_client(
+        db_path,
+        options.provider.as_deref(),
+        options.base_url.as_deref(),
+        &options.kind,
+        options.api_key.as_deref(),
+        options.model.as_deref(),
+    )
+    .await?;
+    let judge = build_client(
+        db_path,
+        options.provider.as_deref(),
+        options.base_url.as_deref(),
+        &options.kind,
+        options.api_key.as_deref(),
+        options.model.as_deref(),
+    )
+    .await?;
+
+    let config = AgentConfig {
+        max_rounds: options.rounds,
+        worker_model: options.model.clone(),
+        ..AgentConfig::default()
+    };
+    let engine = Engine::new(client, judge, config);
+
+    println!("task  {}", options.task);
+    println!("rounds at most {}", options.rounds);
+    let report = engine
+        .run(
+            &options.task,
+            |token| {
+                print!("{token}");
+                let _ = stdout().flush();
+            },
+            |round| {
+                let verdict = match &round.verdict {
+                    loop_agent::Verdict::Done => "DONE".to_string(),
+                    loop_agent::Verdict::Continue(note) => format!("CONTINUE: {note}"),
+                };
+                println!("\n[round {}] judge: {verdict}", round.number);
+            },
+        )
+        .await?;
+
+    println!("\nstatus  {:?}", report.status);
+    println!("rounds  {}", report.rounds);
+    if let Some(remaining) = &report.remaining {
+        println!("left    {remaining}");
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+async fn build_client(
+    db_path: &Path,
+    provider_id: Option<&str>,
+    base_url: Option<&str>,
+    kind: &str,
+    api_key: Option<&str>,
+    model: Option<&str>,
+) -> Result<Client> {
+    let key = api_key
+        .map(str::to_string)
+        .or_else(|| std::env::var("LOOP_API_KEY").ok())
+        .unwrap_or_default();
+
+    let config = if let Some(url) = base_url {
+        let mut cfg = ProviderConfig::new(kind, url);
+        cfg.default_model = model.unwrap_or_default().to_string();
+        cfg
+    } else {
+        let store = Store::open(db_path).await?;
+        let row = match provider_id {
+            Some(id) => store.get_provider(id).await?,
+            None => store.default_provider().await?,
+        };
+        from_row(&row)
+    };
+
+    Ok(Client::new(config, key)?)
+}
+
+fn from_row(row: &ProviderRow) -> ProviderConfig {
+    ProviderConfig {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        kind: row.kind.clone(),
+        base_url: row.base_url.clone(),
+        api_format: loop_providers::ApiFormat::parse(&row.api_format),
+        auth_method: row.auth_method.clone(),
+        auth_header: row.auth_header.clone(),
+        default_model: if row.default_model.is_empty() {
+            row.fallback_model.clone()
+        } else {
+            row.default_model.clone()
+        },
+        headers: row.headers.clone(),
+        timeout_s: row.timeout_s.clamp(5, 600) as u64,
+        temperature: row.temperature as f32,
+        max_tokens: row.max_tokens.clamp(1, 200_000) as u32,
+        is_local: row.is_local,
+    }
 }

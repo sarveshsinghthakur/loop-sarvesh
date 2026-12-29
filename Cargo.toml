@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/loop-core",
     "crates/loop-storage",
+    "crates/loop-providers",
+    "crates/loop-agent",
     "crates/loop-cli",
 ]
 
@@ -15,12 +17,21 @@ license = "MIT"
 anyhow = "1"
 thiserror = "1"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "net"] }
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     "sqlite",
     "macros",
 ] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+] }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
@@ -28,6 +39,8 @@ dirs = "5"
 
 loop-core = { path = "crates/loop-core" }
 loop-storage = { path = "crates/loop-storage" }
+loop-providers = { path = "crates/loop-providers" }
+loop-agent = { path = "crates/loop-agent" }
 
 [profile.release]
 lto = "thin"
