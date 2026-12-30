@@ -228,7 +228,7 @@ provider's `/models` endpoint with its vault key; it saves `last_status`,
 history, report, `pause|resume|stop <id>` on operator tasks, and
 `pause|resume|delete|run <id>` on scheduled tasks), `/reports`,
 `/notifications`, `/workflows`, `/workflow`, `/plugins`, `/mcp` (list, add,
-remove, enable, disable, test, tools), `/code analyze`, `/theme` (list, set, show), `/voice`
+remove, enable, disable, test, tools), `/code` (analyze, plan, preview, apply, run, git), `/theme` (list, set, show), `/voice`
 (status, on, off, voices, say, test), `/image` (config, history, and `<prompt> [--ratio W:H]` through Gemini/Imagen, OpenAI or Stability with the vault key `image:<provider>`), `/record` (start, pause, resume,
 stop, add, save, list, show, script, instruction), `/macro` (list, show,
 create, delete, run), `/schedule` (list, parse, pause, resume, delete, run) and
@@ -257,6 +257,19 @@ against the live APIs in the migration checks.
 `last_error` and `tool_count`, and hide secret header/env values in errors.
 The HTTP path is tested against a local mock server; stdio and SSE are not
 tested against a live MCP server yet.
+
+`/code plan <root> :: <instruction>` sends the folder analysis to the active
+provider and stores the JSON plan in the `code_plans` setting (the newest 20
+plans are kept). The provider key comes from the vault (`provider:<id>`).
+`/code preview <plan>` shows the planned file contents or a unified diff
+against the current files. `/code apply <plan> --approve` copies every file
+it changes to `<data>/backups/<time>-<plan>` first, then writes the files and
+adds a `coding.apply` row to `audit_log`. `/code run <root> :: <cmd> --approve`
+runs one shell command in the folder with credential-looking environment
+variables removed, a 120 s limit, and a `coding.run` audit row. Unsafe paths
+(rooted, drive-letter or `..`) are rejected before any file is touched.
+`/code git <root>` runs `git status --short --branch`. The plan call is not
+tested against a live provider in the migration checks.
 
 Parts that still say "not ported" in the Rust CLI:
 - `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition` and
@@ -394,8 +407,7 @@ quarantine folder is refused.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
 3. Port the subcommands that still say "not ported", as their backends
-   arrive (workflows run, code
-   plan/preview/apply/run, record replay).
+   arrive (workflows run, record replay).
 4. Add Loop-Dive as a small always-on-top window.
 
 The Python backend stays the running product until the Rust CLI and GUI pass

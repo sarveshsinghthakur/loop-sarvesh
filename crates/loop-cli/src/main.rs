@@ -23,6 +23,7 @@ use std::io::{stdout, Write};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
+mod code;
 mod computer;
 mod image;
 mod mcp;
@@ -1236,7 +1237,7 @@ async fn slash(
         "schedule" => schedule::schedule_command(&args).await,
         "computer" => computer::computer_command(&args).await,
         "plan" => plan::plan_command(&args).await,
-        "code" => code_command(&args),
+        "code" => code::code_command(&args).await,
         "doctor" => {
             let paths = LoopPaths::discover();
             println!("loop-rs {}", env!("CARGO_PKG_VERSION"));
@@ -2280,146 +2281,6 @@ async fn mcp_command(args: &str) {
             println!("Unknown /mcp subcommand `{other}`. Try list, add, remove, enable or disable.")
         }
     }
-}
-
-/// Language name for a file extension.
-fn language_of(ext: &str) -> Option<&'static str> {
-    Some(match ext {
-        "py" => "Python",
-        "js" | "mjs" | "cjs" | "jsx" => "JavaScript",
-        "ts" | "tsx" => "TypeScript",
-        "rs" => "Rust",
-        "go" => "Go",
-        "java" => "Java",
-        "c" | "h" => "C",
-        "cpp" | "cc" | "hpp" => "C++",
-        "cs" => "C#",
-        "rb" => "Ruby",
-        "php" => "PHP",
-        "html" => "HTML",
-        "css" => "CSS",
-        "json" => "JSON",
-        "md" => "Markdown",
-        "sh" | "ps1" | "bat" => "Shell",
-        "sql" => "SQL",
-        "yml" | "yaml" => "YAML",
-        _ => return None,
-    })
-}
-
-const MANIFESTS: &[&str] = &[
-    "package.json",
-    "requirements.txt",
-    "pyproject.toml",
-    "Cargo.toml",
-    "go.mod",
-    "pom.xml",
-    "build.gradle",
-    "composer.json",
-    "Gemfile",
-    "package-lock.json",
-    "Dockerfile",
-];
-
-/// Count files, folders, bytes, languages and manifests under a root.
-fn code_command(args: &str) {
-    let parts: Vec<&str> = args.split_whitespace().collect();
-    let sub = parts.first().copied().unwrap_or("");
-    if sub != "analyze" {
-        if sub.is_empty() || sub == "help" {
-            println!("Usage: /code analyze <root>");
-        } else {
-            println!("/code {sub} is not ported to the Rust CLI yet. Only /code analyze works.");
-        }
-        return;
-    }
-    let root = args.trim_start_matches("analyze").trim();
-    if root.is_empty() {
-        println!("Usage: /code analyze <root>");
-        return;
-    }
-    let root_path = Path::new(root);
-    if !root_path.is_dir() {
-        println!("Not a folder: {root}");
-        return;
-    }
-    use std::collections::BTreeMap;
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-    let mut bytes = 0u64;
-    let mut languages: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let mut manifests: Vec<String> = Vec::new();
-    let mut stack = vec![root_path.to_path_buf()];
-    let mut seen = 0u64;
-    while let Some(dir) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read.filter_map(|e| e.ok()) {
-            seen += 1;
-            if seen > 50_000 {
-                println!("Stopped after 50000 entries; the tree is large.");
-                stack.clear();
-                break;
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().to_string();
-            if kind.is_dir() {
-                if [
-                    ".git",
-                    "node_modules",
-                    "target",
-                    "__pycache__",
-                    ".venv",
-                    "venv",
-                    "dist",
-                ]
-                .contains(&name.as_str())
-                {
-                    continue;
-                }
-                dirs += 1;
-                stack.push(entry.path());
-            } else if kind.is_file() {
-                files += 1;
-                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let ext = Path::new(&name)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if let Some(lang) = language_of(&ext) {
-                    *languages.entry(lang).or_insert(0) += 1;
-                }
-                if MANIFESTS.contains(&name.as_str()) {
-                    manifests.push(name);
-                }
-            }
-        }
-    }
-    manifests.sort();
-    manifests.dedup();
-    println!("root      {root}");
-    println!("files     {files}");
-    println!("folders   {dirs}");
-    println!("size      {bytes} bytes");
-    if languages.is_empty() {
-        println!("languages none");
-    } else {
-        let text: Vec<String> = languages
-            .iter()
-            .map(|(lang, n)| format!("{lang} {n}"))
-            .collect();
-        println!("languages {}", text.join(", "));
-    }
-    if manifests.is_empty() {
-        println!("manifests none");
-    } else {
-        println!("manifests {}", manifests.join(", "));
-    }
-    println!("\nPlanning, preview, apply and run for /code are not ported to Rust yet.");
 }
 
 fn json_text(cfg: &serde_json::Map<String, serde_json::Value>, key: &str, default: &str) -> String {
