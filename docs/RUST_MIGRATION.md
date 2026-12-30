@@ -226,13 +226,14 @@ Ready also: `/provider`, `/agent`, `/connectors`, `/tasks`, `/reports`,
 `/notifications`, `/workflows`, `/workflow`, `/plugins`, `/mcp` (list, add,
 remove, enable, disable), `/code analyze`, `/theme` (list, set, show), `/voice`
 (status, on, off), `/image` (config, history), `/record` (start, pause, resume,
-stop, add, save, list, show, script, instruction) and `/macro` (list, show,
-create, delete, run).
+stop, add, save, list, show, script, instruction), `/macro` (list, show,
+create, delete, run), `/schedule` (list, parse, pause, resume, delete, run) and
+`/computer` (status, permissions, on, off, stop, url, app, folder, screenshots,
+applications).
 
-Still `later` (7): `/schedule`, `/stt`, `/mic`, `/call`, `/computer`, `/plan`,
-`/team`. Each one needs a backend that is not in Rust yet: the scheduler and
-operator engines, speech and voice providers, phone calls, computer use, image
-and voice generation over HTTP, the multi-agent team runner and the task
+Still `later` (5): `/stt`, `/mic`, `/call`, `/plan`, `/team`. Each one needs a
+backend that is not in Rust yet: speech and voice providers, phone calls,
+computer use over the screen, the multi-agent team runner and the task
 planner.
 
 Parts that still say "not ported" in the Rust CLI:
@@ -241,6 +242,14 @@ Parts that still say "not ported" in the Rust CLI:
   those steps fails with that message and marks its task FAILED.
 - `/record save` writes a workflow row. `/record replay` and running a saved
   workflow need the browser engine.
+- `/schedule` parses requests with the same rules as `nl.py` and computes the
+  next run time in the named timezone. `/schedule run` runs `reminder` tasks
+  only; `scan`, `report`, `workflow` and `agent` tasks fail with a clear
+  message and nothing runs. The background scheduler loop is not ported: a
+  saved task runs only when `/schedule run` or the Python app runs it.
+- `/computer` reads and writes the shared `computer_permissions` setting.
+  Screenshots, window list, opening apps, browser runs, plans and profiles
+  need the Python computer runtime.
 
 ### GUI screens
 

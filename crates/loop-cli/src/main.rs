@@ -23,6 +23,9 @@ use std::io::{stdout, Write};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
+mod computer;
+mod schedule;
+
 #[derive(Parser, Debug)]
 #[command(name = "loop-rs", version, about = "LOOP — native Rust CLI")]
 struct Cli {
@@ -883,8 +886,28 @@ async fn slash(
                         None => println!("No operator task `{id}`."),
                     }
                 }
+                "pause" | "resume" | "delete" | "run" if parts.len() > 1 => {
+                    let action = parts[0];
+                    let id = parts[1];
+                    let is_schedule = !store
+                        .query_text(&format!(
+                            "select id from schedule_tasks where id = {} or id like {} limit 1",
+                            sql_text(id),
+                            sql_text(&format!("{id}%"))
+                        ))
+                        .await
+                        .unwrap_or_default()
+                        .is_empty();
+                    if is_schedule {
+                        schedule::schedule_command(&format!("{action} {id}")).await;
+                    } else {
+                        println!(
+                            "/tasks {action} needs the operator engine for operator tasks; not ported to Rust yet."
+                        );
+                    }
+                }
                 other => println!(
-                    "Unknown /tasks subcommand `{other}`. Try list, history or report <id>. Pause, resume, stop and run need the operator engine; not ported yet."
+                    "Unknown /tasks subcommand `{other}`. Try list, history or report <id>. Pause, resume, delete and run work on scheduled tasks; the operator engine is not ported yet."
                 ),
             }
         }
@@ -1057,6 +1080,8 @@ async fn slash(
         "image" => image_command(&args).await,
         "macro" => macro_command(&args).await,
         "record" => record_command(&args).await,
+        "schedule" => schedule::schedule_command(&args).await,
+        "computer" => computer::computer_command(&args).await,
         "code" => code_command(&args),
         "doctor" => {
             let paths = LoopPaths::discover();
@@ -1140,12 +1165,12 @@ async fn slash(
 }
 
 /// Quote a value for a raw SQL string literal.
-fn sql_text(value: &str) -> String {
+pub(crate) fn sql_text(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
 /// Accept only short id text: letters, digits, dash and underscore.
-fn safe_id(value: &str) -> Option<&str> {
+pub(crate) fn safe_id(value: &str) -> Option<&str> {
     let value = value.trim();
     if value.is_empty() || value.len() > 64 {
         return None;
@@ -1160,12 +1185,12 @@ fn safe_id(value: &str) -> Option<&str> {
     }
 }
 
-async fn read_db() -> Option<Store> {
+pub(crate) async fn read_db() -> Option<Store> {
     let paths = LoopPaths::discover();
     Store::open(&paths.database()).await.ok()
 }
 
-async fn write_db() -> Option<Store> {
+pub(crate) async fn write_db() -> Option<Store> {
     let paths = LoopPaths::discover();
     Store::open_rw(&paths.database()).await.ok()
 }
@@ -2093,7 +2118,10 @@ fn json_text(cfg: &serde_json::Map<String, serde_json::Value>, key: &str, defaul
     }
 }
 
-async fn json_setting(store: &Store, key: &str) -> serde_json::Map<String, serde_json::Value> {
+pub(crate) async fn json_setting(
+    store: &Store,
+    key: &str,
+) -> serde_json::Map<String, serde_json::Value> {
     store
         .get_setting(key)
         .await
@@ -2216,13 +2244,13 @@ async fn image_command(args: &str) {
     println!("/image <prompt> needs the image provider key from the encrypted vault and a real HTTP call; not ported to the Rust CLI yet. The Python app still has it.");
 }
 
-fn db_now() -> String {
+pub(crate) fn db_now() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%d %H:%M:%S%.6f")
         .to_string()
 }
 
-fn new_hex_id() -> String {
+pub(crate) fn new_hex_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
