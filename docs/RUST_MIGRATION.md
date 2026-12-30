@@ -229,7 +229,7 @@ history, report, `pause|resume|stop <id>` on operator tasks, and
 `pause|resume|delete|run <id>` on scheduled tasks), `/reports`,
 `/notifications`, `/workflows`, `/workflow`, `/plugins`, `/mcp` (list, add,
 remove, enable, disable), `/code analyze`, `/theme` (list, set, show), `/voice`
-(status, on, off), `/image` (config, history), `/record` (start, pause, resume,
+(status, on, off, voices, say, test), `/image` (config, history), `/record` (start, pause, resume,
 stop, add, save, list, show, script, instruction), `/macro` (list, show,
 create, delete, run), `/schedule` (list, parse, pause, resume, delete, run) and
 `/computer` (status, permissions, on, off, stop, url, app, folder, screenshots,
@@ -382,7 +382,7 @@ quarantine folder is refused.
    then the remaining 17.
 3. Port the subcommands that still say "not ported", as their backends
    arrive (workflows run, code
-   plan/preview/apply/run, record replay, voice say/voices/test, image
+   plan/preview/apply/run, record replay, image
    generation, mcp run/test).
 4. Add Loop-Dive as a small always-on-top window.
 

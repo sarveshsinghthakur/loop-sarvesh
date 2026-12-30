@@ -2379,11 +2379,16 @@ async fn voice_command(args: &str) {
         return;
     };
     let cfg = json_setting(&store, "voice_config").await;
-    let sub = args
-        .split_whitespace()
-        .next()
-        .unwrap_or("status")
-        .to_ascii_lowercase();
+    let trimmed = args.trim();
+    let (first, rest) = match trimmed.find(char::is_whitespace) {
+        Some(index) => (&trimmed[..index], trimmed[index..].trim()),
+        None => (trimmed, ""),
+    };
+    let sub = if first.is_empty() {
+        "status".to_string()
+    } else {
+        first.to_ascii_lowercase()
+    };
     match sub.as_str() {
         "on" | "off" => {
             let on = sub == "on";
@@ -2426,12 +2431,43 @@ async fn voice_command(args: &str) {
                 json_text(&cfg, "stt_model", "gemini-2.5-flash")
             );
             println!("API key     kept in the encrypted vault");
-            println!("\n/voice on and /voice off save the mode. /voice say, voices and test need the voice provider; not ported to Rust yet.");
+            println!(
+                "\nUse /voice on, /voice off, /voice voices, /voice say <text> or /voice test."
+            );
         }
-        "voices" | "say" | "test" => {
-            println!("/voice {sub} needs the voice provider and the encrypted key vault; not ported to the Rust CLI yet. The Python app still has it.");
+        "voices" => {
+            let paths = LoopPaths::discover();
+            match voice::voices(&paths).await {
+                Ok(list) => {
+                    println!("Voices  {}", list.len());
+                    for item in list {
+                        println!("  {} — {} ({})", item.voice_id, item.name, item.category);
+                    }
+                }
+                Err(e) => println!("Could not list voices: {e}"),
+            }
         }
-        other => println!("Unknown /voice subcommand `{other}`. Try status, on or off."),
+        "say" => {
+            if rest.is_empty() {
+                println!("Usage: /voice say <text>");
+            } else {
+                let paths = LoopPaths::discover();
+                match voice::synthesize(&paths, rest, None, true).await {
+                    Ok(result) => println!(
+                        "Audio saved to `{}` (see the GUI Voice page).",
+                        result.file.unwrap_or_default()
+                    ),
+                    Err(e) => println!("Speech failed: {e}"),
+                }
+            }
+        }
+        "test" => {
+            let paths = LoopPaths::discover();
+            println!("{}", voice::voice_test(&paths).await);
+        }
+        other => println!(
+            "Unknown /voice subcommand `{other}`. Try status, on, off, voices, say or test."
+        ),
     }
 }
 
