@@ -25,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 
 mod computer;
 mod image;
+mod mcp;
 mod plan;
 mod schedule;
 mod team;
@@ -2013,7 +2014,7 @@ async fn mcp_command(args: &str) {
                     mcp_field(s, "transport")
                 );
             }
-            println!("\nRunning and testing MCP servers is not ported to Rust yet. /mcp add, remove, enable and disable work.");
+            println!("\nUsage: /mcp add <name> ... · /mcp test <name> · /mcp tools <name> · /mcp remove <name>");
         }
         "add" | "create" => {
             let mut name: Option<String> = None;
@@ -2148,7 +2149,7 @@ async fn mcp_command(args: &str) {
             next.push(serde_json::Value::Object(server));
             if save_mcp(&next).await {
                 println!(
-                    "MCP server `{name}` added ({transport}). Testing and tools need the Python MCP client for now."
+                    "MCP server `{name}` added ({transport}). Run `/mcp test {name}` or `/mcp tools {name}`."
                 );
             }
         }
@@ -2202,7 +2203,78 @@ async fn mcp_command(args: &str) {
             }
         }
         "test" | "ping" | "tools" => {
-            println!("/mcp {sub} needs the MCP client; not ported to the Rust CLI yet. The Python app still has it.");
+            let Some(reference) = tokens.get(1).copied() else {
+                println!("Usage: /mcp {sub} <name>");
+                return;
+            };
+            let Some(target) = find_mcp(&servers, reference) else {
+                println!("MCP server `{reference}` not found.");
+                return;
+            };
+            let name = mcp_field(target, "name");
+            let id = mcp_field(target, "id");
+            let outcome = mcp::list_tools(target, std::time::Duration::from_secs(30)).await;
+            let (status, error, count) = match &outcome {
+                Ok(tools) => ("ok", String::new(), Some(tools.len())),
+                Err(error) => ("error", error.clone(), None),
+            };
+            let next: Vec<serde_json::Value> = servers
+                .iter()
+                .map(|s| {
+                    let mut s = s.clone();
+                    if mcp_field(&s, "id") == id || mcp_field(&s, "name") == name {
+                        if let Some(obj) = s.as_object_mut() {
+                            obj.insert(
+                                "last_status".into(),
+                                serde_json::Value::String(status.to_string()),
+                            );
+                            obj.insert(
+                                "last_error".into(),
+                                serde_json::Value::String(error.clone()),
+                            );
+                            if let Some(count) = count {
+                                obj.insert("tool_count".into(), serde_json::Value::from(count));
+                            }
+                        }
+                    }
+                    s
+                })
+                .collect();
+            save_mcp(&next).await;
+            match outcome {
+                Ok(tools) => {
+                    if sub == "tools" {
+                        println!("{name} tools ({})", tools.len());
+                        for tool in &tools {
+                            let description = if tool.description.is_empty() {
+                                "no description"
+                            } else {
+                                tool.description.as_str()
+                            };
+                            println!("  {} — {description}", tool.name);
+                        }
+                    } else {
+                        let names = tools
+                            .iter()
+                            .take(20)
+                            .map(|tool| format!("`{}`", tool.name))
+                            .collect::<Vec<_>>();
+                        let names = if names.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            names.join(", ")
+                        };
+                        println!("`{name}` connected — {} tool(s): {names}", tools.len());
+                    }
+                }
+                Err(error) => {
+                    if sub == "tools" {
+                        println!("`{name}`: {error}");
+                    } else {
+                        println!("`{name}` failed: {error}");
+                    }
+                }
+            }
         }
         other => {
             println!("Unknown /mcp subcommand `{other}`. Try list, add, remove, enable or disable.")

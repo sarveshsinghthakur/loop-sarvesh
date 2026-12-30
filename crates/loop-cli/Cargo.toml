@@ -32,7 +32,8 @@ cbc.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 windows.workspace = true
-tokio = { workspace = true, features = ["io-std"] }
+futures-util.workspace = true
+tokio = { workspace = true, features = ["io-std", "process", "sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 cpal = "0.18.2"
