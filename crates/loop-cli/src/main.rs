@@ -1053,6 +1053,8 @@ async fn slash(
         }
         "plugins" => plugins_command(&args),
         "mcp" => mcp_command(&args).await,
+        "voice" => voice_command(&args).await,
+        "image" => image_command(&args).await,
         "code" => code_command(&args),
         "doctor" => {
             let paths = LoopPaths::discover();
@@ -2077,6 +2079,139 @@ fn code_command(args: &str) {
         println!("manifests {}", manifests.join(", "));
     }
     println!("\nPlanning, preview, apply and run for /code are not ported to Rust yet.");
+}
+
+fn json_text(cfg: &serde_json::Map<String, serde_json::Value>, key: &str, default: &str) -> String {
+    match cfg.get(key) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Null) | None => default.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+async fn json_setting(store: &Store, key: &str) -> serde_json::Map<String, serde_json::Value> {
+    store
+        .get_setting(key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+async fn voice_command(args: &str) {
+    let Some(store) = read_db().await else {
+        println!("Could not open the database.");
+        return;
+    };
+    let cfg = json_setting(&store, "voice_config").await;
+    let sub = args
+        .split_whitespace()
+        .next()
+        .unwrap_or("status")
+        .to_ascii_lowercase();
+    match sub.as_str() {
+        "on" | "off" => {
+            let on = sub == "on";
+            let mut next = cfg.clone();
+            next.insert("enabled".into(), serde_json::Value::Bool(on));
+            let text = serde_json::to_string(&serde_json::Value::Object(next)).unwrap_or_default();
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            match store.set_setting("voice_config", &text).await {
+                Ok(()) => println!("Voice mode is {}.", if on { "on" } else { "off" }),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "status" => {
+            let provider = json_text(&cfg, "provider", "gemini");
+            let label = if provider == "elevenlabs" {
+                "ElevenLabs"
+            } else {
+                "Google Gemini"
+            };
+            let enabled = cfg
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!("Voice ({label})");
+            println!("mode        {}", if enabled { "on" } else { "off" });
+            println!(
+                "voice       {} ({})",
+                json_text(&cfg, "voice_name", "Kore"),
+                json_text(&cfg, "voice_id", "Kore")
+            );
+            println!(
+                "tts model   {}",
+                json_text(&cfg, "model_id", "gemini-2.5-flash-preview-tts")
+            );
+            println!(
+                "stt model   {}",
+                json_text(&cfg, "stt_model", "gemini-2.5-flash")
+            );
+            println!("API key     kept in the encrypted vault; the Rust CLI does not read it");
+            println!("\n/voice on and /voice off save the mode. /voice say, voices and test need the voice provider; not ported to Rust yet.");
+        }
+        "voices" | "say" | "test" => {
+            println!("/voice {sub} needs the voice provider and the encrypted key vault; not ported to the Rust CLI yet. The Python app still has it.");
+        }
+        other => println!("Unknown /voice subcommand `{other}`. Try status, on or off."),
+    }
+}
+
+async fn image_command(args: &str) {
+    let Some(store) = read_db().await else {
+        println!("Could not open the database.");
+        return;
+    };
+    let trimmed = args.trim();
+    let first = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if trimmed.is_empty() || first == "help" || first == "config" {
+        let cfg = json_setting(&store, "image_config").await;
+        println!("Image provider");
+        println!("provider    {}", json_text(&cfg, "provider", "gemini"));
+        println!(
+            "model       {}",
+            json_text(&cfg, "model", "gemini-2.5-flash-image")
+        );
+        println!("ratio       {}", json_text(&cfg, "default_ratio", "1:1"));
+        println!(
+            "size        {}",
+            json_text(&cfg, "default_size", "1024x1024")
+        );
+        println!("base url    {}", json_text(&cfg, "base_url", "(default)"));
+        println!("API key     kept in the encrypted vault; the Rust CLI does not read it");
+        println!("\nUsage: /image history lists saved images. Image generation needs the provider key; not ported to Rust yet.");
+        return;
+    }
+    if first == "history" {
+        let rows = store
+            .query_text("select substr(id,1,8), prompt, provider, model, aspect_ratio, status, created_at from image_generations order by created_at desc limit 20")
+            .await
+            .unwrap_or_default();
+        if rows.is_empty() {
+            println!("No images generated yet.");
+        } else {
+            println!("Recent images  {}", rows.len());
+            print_rows(
+                &rows,
+                &[
+                    "id", "prompt", "provider", "model", "ratio", "status", "created",
+                ],
+            );
+        }
+        return;
+    }
+    println!("/image <prompt> needs the image provider key from the encrypted vault and a real HTTP call; not ported to the Rust CLI yet. The Python app still has it.");
 }
 
 fn print_help() {

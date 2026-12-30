@@ -130,12 +130,12 @@ pub const COMMANDS: &[Command] = &[
     later("team", "<objective>", "Run a team of agents", "AI", &[]),
     later("schedule", "<request>", "Schedule a task", "Actions", &[]),
     ready("tasks", "[list]", "List scheduled tasks", "Actions", &[]),
-    later("voice", "[status]", "Voice control", "Actions", &[]),
+    ready("voice", "[status]", "Voice control", "Actions", &[]),
     later("stt", "<file>", "Transcribe an audio file", "Actions", &[]),
     later("mic", "[seconds]", "Record and transcribe", "Actions", &[]),
     later("call", "<number>", "Start a phone call", "Actions", &[]),
     later("computer", "[status]", "Local computer use", "Actions", &[]),
-    later("image", "<prompt>", "Generate an image", "Actions", &[]),
+    ready("image", "<prompt>", "Generate an image", "Actions", &[]),
     ready("code", "analyze", "Coding agent", "Actions", &[]),
     ready("workflow", "[list]", "Run a workflow", "Actions", &[]),
     ready("workflows", "[list]", "Workflow library", "Actions", &[]),
@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn a_not_ported_command_says_so() {
-        assert_eq!(find("voice").unwrap().state, State::NotPorted);
+        assert_eq!(find("call").unwrap().state, State::NotPorted);
         assert_eq!(find("connectors").unwrap().state, State::Ready);
         assert_eq!(find("scan").unwrap().state, State::Ready);
         assert_eq!(find("scan").unwrap().signature(), "/scan <path>");

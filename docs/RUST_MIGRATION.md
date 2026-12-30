@@ -224,12 +224,13 @@ file behind. Nothing scans the file yet, so the command says so.
 
 Ready also: `/provider`, `/agent`, `/connectors`, `/tasks`, `/reports`,
 `/notifications`, `/workflows`, `/workflow`, `/plugins`, `/mcp` (list, add,
-remove, enable, disable), `/code analyze` and `/theme` (list, set, show).
+remove, enable, disable), `/code analyze`, `/theme` (list, set, show), `/voice`
+(status, on, off) and `/image` (config, history).
 
-Still `later` (11): `/schedule`, `/voice`, `/stt`, `/mic`, `/call`,
-`/computer`, `/image`, `/record`, `/macro`, `/plan`, `/team`. Each one needs a
-backend that is not in Rust yet: the scheduler and operator engines, voice and
-speech, phone calls, computer use, image generation, workflow recording and
+Still `later` (9): `/schedule`, `/stt`, `/mic`, `/call`, `/computer`, `/record`,
+`/macro`, `/plan`, `/team`. Each one needs a backend that is not in Rust yet:
+the scheduler and operator engines, speech and voice providers, phone calls,
+computer use, image and voice generation over HTTP, workflow recording and
 macros, and the multi-agent team runner.
 
 ### GUI screens
