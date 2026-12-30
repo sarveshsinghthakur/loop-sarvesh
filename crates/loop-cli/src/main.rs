@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
 mod computer;
+mod image;
 mod plan;
 mod schedule;
 mod team;
@@ -2484,8 +2485,11 @@ async fn image_command(args: &str) {
         .to_ascii_lowercase();
     if trimmed.is_empty() || first == "help" || first == "config" {
         let cfg = json_setting(&store, "image_config").await;
+        let provider = json_text(&cfg, "provider", "gemini");
+        let paths = LoopPaths::discover();
+        let has_key = image::key_for(&paths, &provider).is_some();
         println!("Image provider");
-        println!("provider    {}", json_text(&cfg, "provider", "gemini"));
+        println!("provider    {}", provider);
         println!(
             "model       {}",
             json_text(&cfg, "model", "gemini-2.5-flash-image")
@@ -2496,8 +2500,8 @@ async fn image_command(args: &str) {
             json_text(&cfg, "default_size", "1024x1024")
         );
         println!("base url    {}", json_text(&cfg, "base_url", "(default)"));
-        println!("API key     kept in the encrypted vault; the Rust CLI does not read it");
-        println!("\nUsage: /image history lists saved images. Image generation needs the provider key; not ported to Rust yet.");
+        println!("API key     {}", if has_key { "set" } else { "not set" });
+        println!("\nUsage: /image <prompt> [--ratio 16:9] or /image history.");
         return;
     }
     if first == "history" {
@@ -2518,7 +2522,31 @@ async fn image_command(args: &str) {
         }
         return;
     }
-    println!("/image <prompt> needs the image provider key from the encrypted vault and a real HTTP call; not ported to the Rust CLI yet. The Python app still has it.");
+    let (prompt, ratio) = image::parse_prompt(trimmed);
+    if prompt.is_empty() {
+        println!("Usage: /image <prompt> [--ratio 16:9]");
+        return;
+    }
+    let paths = LoopPaths::discover();
+    let ratio = match ratio {
+        Some(value) => value,
+        None => json_text(
+            &json_setting(&store, "image_config").await,
+            "default_ratio",
+            "1:1",
+        ),
+    };
+    match image::generate(&store, &paths, &prompt, Some(&ratio)).await {
+        Ok(images) => {
+            if let Some(first) = images.first() {
+                println!(
+                    "Generated image `{}` ({ratio}). Open GUI → Images to preview and export.",
+                    first.file
+                );
+            }
+        }
+        Err(e) => println!("Image generation failed: {e}"),
+    }
 }
 
 pub(crate) fn db_now() -> String {

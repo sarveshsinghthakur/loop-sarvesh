@@ -229,7 +229,7 @@ history, report, `pause|resume|stop <id>` on operator tasks, and
 `pause|resume|delete|run <id>` on scheduled tasks), `/reports`,
 `/notifications`, `/workflows`, `/workflow`, `/plugins`, `/mcp` (list, add,
 remove, enable, disable), `/code analyze`, `/theme` (list, set, show), `/voice`
-(status, on, off, voices, say, test), `/image` (config, history), `/record` (start, pause, resume,
+(status, on, off, voices, say, test), `/image` (config, history, and `<prompt> [--ratio W:H]` through Gemini/Imagen, OpenAI or Stability with the vault key `image:<provider>`), `/record` (start, pause, resume,
 stop, add, save, list, show, script, instruction), `/macro` (list, show,
 create, delete, run), `/schedule` (list, parse, pause, resume, delete, run) and
 `/computer` (status, permissions, on, off, stop, url, app, folder, screenshots,
@@ -244,6 +244,13 @@ ElevenLabs with the key from the encrypted vault (`voice:gemini`,
 agent. `/team` runs the needed specialist roles through `loop-agent`, writes
 the `operator_tasks`, `operator_task_events` and `operator_notifications` rows
 and prints the report. No slash command is left `later`.
+
+`/image <prompt> [--ratio W:H]` calls the configured image provider (Gemini /
+Imagen, OpenAI, Stability or a custom OpenAI-compatible base URL) with the
+vault key `image:<provider>`. Each image is saved as
+`<data>/images/img-<unix>-<hex>.<ext>` and written to `image_generations`,
+including an `error` row when the call fails. The provider call is not tested
+against the live APIs in the migration checks.
 
 Parts that still say "not ported" in the Rust CLI:
 - `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition` and
@@ -382,8 +389,7 @@ quarantine folder is refused.
    then the remaining 17.
 3. Port the subcommands that still say "not ported", as their backends
    arrive (workflows run, code
-   plan/preview/apply/run, record replay, image
-   generation, mcp run/test).
+   plan/preview/apply/run, record replay, mcp run/test).
 4. Add Loop-Dive as a small always-on-top window.
 
 The Python backend stays the running product until the Rust CLI and GUI pass
