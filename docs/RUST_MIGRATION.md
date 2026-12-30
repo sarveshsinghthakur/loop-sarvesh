@@ -176,7 +176,7 @@ Key columns already used by `loop-storage`:
 | `loop-security` | type from bytes, name against bytes, file end, headers, locked archives, text hints, ClamAV, YARA and Windows Defender engines, JSON report, verdict with exit code, quarantine with a manifest | 26 tests on synthetic files; real scans of a page, a text file and a fake program |
 | `loop-verifier` | acceptance criteria checked with real evidence: file exists, text found, SHA-256 match, program exit code; paths stay in the root; commands ask first | 12 tests on a temp folder |
 | `loop-tui` | chat screen: sessions, turns, input line, command palette, keys, streaming answer from one worker thread | 9 tests, drawn with the Ratatui test backend |
-| `loop-gui` | egui/eframe desktop: chat with slash commands, history, models, settings (read/write); streams answers from a worker thread; loads messages | builds; `loop-gui` binary opens a window |
+| `loop-gui` | egui/eframe desktop: 23 tabs for all screens; chat with slash commands, history, models, settings, security scan, files, theme, setup; saved rows for the other screens; streams answers from a worker thread | builds; `loop-gui` binary opens a window |
 | `loop-cli` | `doctor`, `history`, `models`, `provider`, `chat` with slash commands, `ui`, `verify`, `agent run`, `tool`, `download`, `security`, `commands` | ran against a mock server and a temp folder |
 | `loop-gui`, tools, connectors | not started | — |
 | `loop-dive` | small always-on-top window reusing the GUI app | builds; `loop-dive` binary opens a window |
@@ -222,9 +222,34 @@ metadata address is refused, and every redirect is checked again. The size
 limit stops a runaway download, and a refused or cancelled download leaves no
 file behind. Nothing scans the file yet, so the command says so.
 
-What is still not ported: the other 20 commands of the Python CLI, all 22 GUI
-screens, connectors and Loop-Dive.
-The Python app is still the product.
+Ready also: `/provider`, `/agent`, `/connectors`, `/tasks`, `/reports`,
+`/notifications`, `/workflows`, `/workflow`, `/plugins`, `/mcp` (list, add,
+remove, enable, disable), `/code analyze` and `/theme` (list, set, show).
+
+Still `later` (11): `/schedule`, `/voice`, `/stt`, `/mic`, `/call`,
+`/computer`, `/image`, `/record`, `/macro`, `/plan`, `/team`. Each one needs a
+backend that is not in Rust yet: the scheduler and operator engines, voice and
+speech, phone calls, computer use, image generation, workflow recording and
+macros, and the multi-agent team runner.
+
+### GUI screens
+
+`loop-gui` has all 23 screens from the web app as tabs: Chat, History, Agents,
+Manager, Files, Security, Connectors, Models, Email, Computer, Operator,
+Scheduler, Voice, Coding, Images, Icons, Workflows, Automation, Tasks, Theme,
+Settings, Setup and Skills.
+
+- Living screens: Chat (with slash commands and saved turns), History (open,
+  rename, delete, search by title or text), Models (switch active model),
+  Settings (read and write settings), Security (real scan of one file), Files
+  (browse a folder and start a scan), Theme (save the active theme) and Setup
+  (app, database, engines and row counts).
+- Data screens: Agents, Manager, Connectors, Email, Computer, Operator,
+  Scheduler, Voice, Coding, Images, Icons, Workflows, Automation, Tasks and
+  Skills read and show the saved rows from the real database. They show a clear
+  line when the backend for that screen is not ported to Rust yet.
+
+The compact window (Loop-Dive) uses the chat screen only.
 
 ### Security scan
 

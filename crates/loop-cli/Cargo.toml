@@ -21,6 +21,7 @@ loop-verifier.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+chrono.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

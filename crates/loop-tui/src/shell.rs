@@ -307,8 +307,8 @@ impl App {
                     text: "/scan needs the terminal. Run it with `loop-rs chat`.".into(),
                 });
             }
-            "provider" | "agent" | "connectors" | "tasks" | "workflows" | "reports"
-            | "notifications" | "plugins" => {
+            "provider" | "agent" | "connectors" | "tasks" | "workflows" | "workflow"
+            | "reports" | "notifications" | "plugins" | "mcp" | "code" => {
                 self.lines.push(Line {
                     who: "note".into(),
                     text: format!(

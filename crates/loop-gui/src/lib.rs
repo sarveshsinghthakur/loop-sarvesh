@@ -487,7 +487,7 @@ impl App {
                 self.lines
                     .push(("note".to_string(), "Opened the Tasks tab.".to_string()));
             }
-            "workflows" => {
+            "workflows" | "workflow" => {
                 self.tab = Tab::Workflows;
                 self.lines
                     .push(("note".to_string(), "Opened the Workflows tab.".to_string()));
@@ -511,7 +511,7 @@ impl App {
                     "/plugins needs the terminal. Run it with `loop-rs chat`.".to_string(),
                 ));
             }
-            "scan" | "run" | "export" => {
+            "scan" | "run" | "export" | "mcp" | "code" => {
                 self.lines.push((
                     "note".to_string(),
                     format!(

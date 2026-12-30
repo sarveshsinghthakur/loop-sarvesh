@@ -996,7 +996,7 @@ async fn slash(
                 ),
             }
         }
-        "workflows" => {
+        "workflows" | "workflow" => {
             let Some(store) = read_db().await else {
                 println!("Could not open the database.");
                 return Ok(Slash::Keep);
@@ -1052,6 +1052,8 @@ async fn slash(
             }
         }
         "plugins" => plugins_command(&args),
+        "mcp" => mcp_command(&args).await,
+        "code" => code_command(&args),
         "doctor" => {
             let paths = LoopPaths::discover();
             println!("loop-rs {}", env!("CARGO_PKG_VERSION"));
@@ -1622,6 +1624,459 @@ fn plugins_command(args: &str) {
         }
         other => println!("Unknown /plugins subcommand `{other}`. Try list or validate <path>."),
     }
+}
+
+async fn load_mcp(store: &Store) -> Vec<serde_json::Value> {
+    store
+        .get_setting("mcp_servers")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn mcp_field(server: &serde_json::Value, key: &str) -> String {
+    server
+        .get(key)
+        .map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+/// Find one MCP server by id, id prefix or name.
+fn find_mcp<'a>(
+    servers: &'a [serde_json::Value],
+    reference: &str,
+) -> Option<&'a serde_json::Value> {
+    let needle = reference.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    servers
+        .iter()
+        .find(|s| mcp_field(s, "id") == needle)
+        .or_else(|| {
+            servers
+                .iter()
+                .find(|s| mcp_field(s, "name").eq_ignore_ascii_case(needle))
+        })
+        .or_else(|| {
+            servers
+                .iter()
+                .find(|s| mcp_field(s, "id").starts_with(needle))
+        })
+}
+
+async fn save_mcp(servers: &[serde_json::Value]) -> bool {
+    let Some(store) = write_db().await else {
+        println!("Could not open the database for writing.");
+        return false;
+    };
+    let text = match serde_json::to_string(servers) {
+        Ok(text) => text,
+        Err(e) => {
+            println!("error: {e}");
+            return false;
+        }
+    };
+    match store.set_setting("mcp_servers", &text).await {
+        Ok(()) => true,
+        Err(e) => {
+            println!("error: {e}");
+            false
+        }
+    }
+}
+
+async fn mcp_command(args: &str) {
+    let Some(store) = read_db().await else {
+        println!("Could not open the database.");
+        return;
+    };
+    let servers = load_mcp(&store).await;
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let sub = tokens
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "list".to_string());
+    match sub.as_str() {
+        "list" | "ls" | "status" => {
+            if servers.is_empty() {
+                println!("No MCP servers configured.");
+                println!("Add one with /mcp add <name> --transport http --url <url>.");
+                return;
+            }
+            println!("MCP Servers  {}", servers.len());
+            for s in &servers {
+                let target = {
+                    let url = mcp_field(s, "url");
+                    if url.is_empty() {
+                        mcp_field(s, "command")
+                    } else {
+                        url
+                    }
+                };
+                let on = if s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    "on"
+                } else {
+                    "off"
+                };
+                let status = s
+                    .get("last_status")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("unknown");
+                let tools = s.get("tool_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                let error = s
+                    .get("last_error")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!(" ({v})"))
+                    .unwrap_or_default();
+                println!(
+                    "  {on:<3} {}  {}  status {status}  {tools} tools  {target}{error}",
+                    mcp_field(s, "name"),
+                    mcp_field(s, "transport")
+                );
+            }
+            println!("\nRunning and testing MCP servers is not ported to Rust yet. /mcp add, remove, enable and disable work.");
+        }
+        "add" | "create" => {
+            let mut name: Option<String> = None;
+            let mut transport: Option<String> = None;
+            let mut command = String::new();
+            let mut url = String::new();
+            let mut cwd = String::new();
+            let mut enabled = true;
+            let mut args_list: Vec<String> = Vec::new();
+            let mut env = serde_json::Map::new();
+            let mut headers = serde_json::Map::new();
+            let mut i = 1;
+            while i < tokens.len() {
+                let t = tokens[i];
+                let next = tokens.get(i + 1).copied();
+                match t {
+                    "--transport" | "-t" => {
+                        transport = next.map(str::to_string);
+                        i += 2;
+                    }
+                    "--command" | "-c" => {
+                        command = next.unwrap_or("").to_string();
+                        i += 2;
+                    }
+                    "--arg" | "-a" => {
+                        if let Some(a) = next {
+                            args_list.push(a.to_string());
+                        }
+                        i += 2;
+                    }
+                    "--url" => {
+                        url = next.unwrap_or("").to_string();
+                        i += 2;
+                    }
+                    "--cwd" => {
+                        cwd = next.unwrap_or("").to_string();
+                        i += 2;
+                    }
+                    "--env" | "-e" => {
+                        if let Some((k, v)) = next.and_then(|n| n.split_once('=')) {
+                            env.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+                        }
+                        i += 2;
+                    }
+                    "--header" | "-H" => {
+                        if let Some((k, v)) = next.and_then(|n| n.split_once('=')) {
+                            headers.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+                        }
+                        i += 2;
+                    }
+                    "--disabled" | "--no-enable" => {
+                        enabled = false;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => i += 1,
+                    other => {
+                        if name.is_none() {
+                            name = Some(other.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let Some(name) = name else {
+                println!("Usage: /mcp add <name> [--transport stdio|http|sse] [--command CMD] [--arg X] [--url URL] [--env K=V] [--header K=V] [--cwd DIR] [--disabled]");
+                return;
+            };
+            if find_mcp(&servers, &name).is_some() {
+                println!("An MCP server named `{name}` already exists.");
+                return;
+            }
+            let transport = transport.unwrap_or_else(|| {
+                if url.is_empty() {
+                    "stdio".to_string()
+                } else {
+                    "http".to_string()
+                }
+            });
+            if !["stdio", "http", "sse"].contains(&transport.as_str()) {
+                println!("Unknown transport `{transport}`. Use stdio, http or sse.");
+                return;
+            }
+            if transport == "stdio" && command.is_empty() {
+                println!("A stdio server needs --command <program>.");
+                return;
+            }
+            if transport != "stdio" && url.is_empty() {
+                println!("A {transport} server needs --url <url>.");
+                return;
+            }
+            // 12 hex characters from the clock, like the Python app does.
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let id = format!("{:012x}", nanos & 0xffff_ffff_ffff);
+            let mut server = serde_json::Map::new();
+            server.insert("id".into(), serde_json::Value::String(id));
+            server.insert("name".into(), serde_json::Value::String(name.clone()));
+            server.insert(
+                "transport".into(),
+                serde_json::Value::String(transport.clone()),
+            );
+            server.insert("command".into(), serde_json::Value::String(command));
+            server.insert(
+                "args".into(),
+                serde_json::Value::Array(
+                    args_list
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+            server.insert("env".into(), serde_json::Value::Object(env));
+            server.insert("cwd".into(), serde_json::Value::String(cwd));
+            server.insert("url".into(), serde_json::Value::String(url));
+            server.insert("headers".into(), serde_json::Value::Object(headers));
+            server.insert("enabled".into(), serde_json::Value::Bool(enabled));
+            server.insert(
+                "created_at".into(),
+                serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+            );
+            server.insert(
+                "last_status".into(),
+                serde_json::Value::String(String::new()),
+            );
+            server.insert(
+                "last_error".into(),
+                serde_json::Value::String(String::new()),
+            );
+            let mut next = servers.clone();
+            next.push(serde_json::Value::Object(server));
+            if save_mcp(&next).await {
+                println!(
+                    "MCP server `{name}` added ({transport}). Testing and tools need the Python MCP client for now."
+                );
+            }
+        }
+        "remove" | "rm" | "delete" => {
+            let Some(reference) = tokens.get(1).copied() else {
+                println!("Usage: /mcp remove <name|id>");
+                return;
+            };
+            let Some(target) = find_mcp(&servers, reference) else {
+                println!("MCP server `{reference}` not found.");
+                return;
+            };
+            let name = mcp_field(target, "name");
+            let next: Vec<serde_json::Value> = servers
+                .iter()
+                .filter(|s| mcp_field(s, "name") != name)
+                .cloned()
+                .collect();
+            if save_mcp(&next).await {
+                println!("MCP server `{name}` removed.");
+            }
+        }
+        "enable" | "disable" => {
+            let Some(reference) = tokens.get(1).copied() else {
+                println!("Usage: /mcp {sub} <name>");
+                return;
+            };
+            let Some(target) = find_mcp(&servers, reference) else {
+                println!("MCP server `{reference}` not found.");
+                return;
+            };
+            let name = mcp_field(target, "name");
+            let on = sub == "enable";
+            let next: Vec<serde_json::Value> = servers
+                .iter()
+                .map(|s| {
+                    let mut s = s.clone();
+                    if mcp_field(&s, "name") == name {
+                        if let Some(obj) = s.as_object_mut() {
+                            obj.insert("enabled".into(), serde_json::Value::Bool(on));
+                        }
+                    }
+                    s
+                })
+                .collect();
+            if save_mcp(&next).await {
+                println!(
+                    "MCP server `{name}` {}.",
+                    if on { "enabled" } else { "disabled" }
+                );
+            }
+        }
+        "test" | "ping" | "tools" => {
+            println!("/mcp {sub} needs the MCP client; not ported to the Rust CLI yet. The Python app still has it.");
+        }
+        other => {
+            println!("Unknown /mcp subcommand `{other}`. Try list, add, remove, enable or disable.")
+        }
+    }
+}
+
+/// Language name for a file extension.
+fn language_of(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "py" => "Python",
+        "js" | "mjs" | "cjs" | "jsx" => "JavaScript",
+        "ts" | "tsx" => "TypeScript",
+        "rs" => "Rust",
+        "go" => "Go",
+        "java" => "Java",
+        "c" | "h" => "C",
+        "cpp" | "cc" | "hpp" => "C++",
+        "cs" => "C#",
+        "rb" => "Ruby",
+        "php" => "PHP",
+        "html" => "HTML",
+        "css" => "CSS",
+        "json" => "JSON",
+        "md" => "Markdown",
+        "sh" | "ps1" | "bat" => "Shell",
+        "sql" => "SQL",
+        "yml" | "yaml" => "YAML",
+        _ => return None,
+    })
+}
+
+const MANIFESTS: &[&str] = &[
+    "package.json",
+    "requirements.txt",
+    "pyproject.toml",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "composer.json",
+    "Gemfile",
+    "package-lock.json",
+    "Dockerfile",
+];
+
+/// Count files, folders, bytes, languages and manifests under a root.
+fn code_command(args: &str) {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    let sub = parts.first().copied().unwrap_or("");
+    if sub != "analyze" {
+        if sub.is_empty() || sub == "help" {
+            println!("Usage: /code analyze <root>");
+        } else {
+            println!("/code {sub} is not ported to the Rust CLI yet. Only /code analyze works.");
+        }
+        return;
+    }
+    let root = args.trim_start_matches("analyze").trim();
+    if root.is_empty() {
+        println!("Usage: /code analyze <root>");
+        return;
+    }
+    let root_path = Path::new(root);
+    if !root_path.is_dir() {
+        println!("Not a folder: {root}");
+        return;
+    }
+    use std::collections::BTreeMap;
+    let mut files = 0u64;
+    let mut dirs = 0u64;
+    let mut bytes = 0u64;
+    let mut languages: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut manifests: Vec<String> = Vec::new();
+    let mut stack = vec![root_path.to_path_buf()];
+    let mut seen = 0u64;
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.filter_map(|e| e.ok()) {
+            seen += 1;
+            if seen > 50_000 {
+                println!("Stopped after 50000 entries; the tree is large.");
+                stack.clear();
+                break;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if kind.is_dir() {
+                if [
+                    ".git",
+                    "node_modules",
+                    "target",
+                    "__pycache__",
+                    ".venv",
+                    "venv",
+                    "dist",
+                ]
+                .contains(&name.as_str())
+                {
+                    continue;
+                }
+                dirs += 1;
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                files += 1;
+                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let ext = Path::new(&name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if let Some(lang) = language_of(&ext) {
+                    *languages.entry(lang).or_insert(0) += 1;
+                }
+                if MANIFESTS.contains(&name.as_str()) {
+                    manifests.push(name);
+                }
+            }
+        }
+    }
+    manifests.sort();
+    manifests.dedup();
+    println!("root      {root}");
+    println!("files     {files}");
+    println!("folders   {dirs}");
+    println!("size      {bytes} bytes");
+    if languages.is_empty() {
+        println!("languages none");
+    } else {
+        let text: Vec<String> = languages
+            .iter()
+            .map(|(lang, n)| format!("{lang} {n}"))
+            .collect();
+        println!("languages {}", text.join(", "));
+    }
+    if manifests.is_empty() {
+        println!("manifests none");
+    } else {
+        println!("manifests {}", manifests.join(", "));
+    }
+    println!("\nPlanning, preview, apply and run for /code are not ported to Rust yet.");
 }
 
 fn print_help() {
