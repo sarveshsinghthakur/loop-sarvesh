@@ -2623,6 +2623,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "cpal",
+ "futures-util",
  "hmac",
  "loop-agent",
  "loop-core",
