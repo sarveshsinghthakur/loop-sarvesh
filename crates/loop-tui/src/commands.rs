@@ -48,23 +48,6 @@ const fn ready(
     }
 }
 
-const fn later(
-    name: &'static str,
-    args: &'static str,
-    description: &'static str,
-    group: &'static str,
-    aliases: &'static [&'static str],
-) -> Command {
-    Command {
-        name,
-        args,
-        description,
-        group,
-        aliases,
-        state: State::NotPorted,
-    }
-}
-
 pub const COMMANDS: &[Command] = &[
     ready("help", "", "Show every command", "Session", &["?"]),
     ready("model", "[name]", "Show or switch the model", "AI", &["m"]),
@@ -127,7 +110,7 @@ pub const COMMANDS: &[Command] = &[
         &["agents"],
     ),
     ready("loop", "", "Toggle the work loop", "AI", &[]),
-    later("team", "<objective>", "Run a team of agents", "AI", &[]),
+    ready("team", "<objective>", "Run a team of agents", "AI", &[]),
     ready(
         "schedule",
         "[list|parse]",
@@ -138,7 +121,13 @@ pub const COMMANDS: &[Command] = &[
     ready("tasks", "[list]", "List scheduled tasks", "Actions", &[]),
     ready("voice", "[status]", "Voice control", "Actions", &[]),
     ready("stt", "<file>", "Transcribe an audio file", "Actions", &[]),
-    later("mic", "[seconds]", "Record and transcribe", "Actions", &[]),
+    ready(
+        "mic",
+        "[seconds] [--send]",
+        "Record and transcribe",
+        "Actions",
+        &[],
+    ),
     ready("call", "<number>", "Start a phone call", "Actions", &[]),
     ready("computer", "[status]", "Local computer use", "Actions", &[]),
     ready("image", "<prompt>", "Generate an image", "Actions", &[]),
@@ -316,10 +305,17 @@ mod tests {
     }
 
     #[test]
-    fn a_not_ported_command_says_so() {
-        assert_eq!(find("mic").unwrap().state, State::NotPorted);
+    fn every_command_is_ready_in_the_rust_cli() {
+        assert_eq!(find("mic").unwrap().state, State::Ready);
+        assert_eq!(find("team").unwrap().state, State::Ready);
         assert_eq!(find("connectors").unwrap().state, State::Ready);
         assert_eq!(find("scan").unwrap().state, State::Ready);
         assert_eq!(find("scan").unwrap().signature(), "/scan <path>");
+        let later: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| c.state == State::NotPorted)
+            .map(|c| c.name)
+            .collect();
+        assert!(later.is_empty(), "commands not ported yet: {later:?}");
     }
 }

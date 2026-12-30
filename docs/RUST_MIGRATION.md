@@ -232,9 +232,14 @@ create, delete, run), `/schedule` (list, parse, pause, resume, delete, run) and
 applications, profiles, windows, open, screenshot, local, inspect) and `/plan`
 (new plan, show, approve).
 
-Still `later` (4): `/stt`, `/mic`, `/call`, `/team`. Each one needs a backend
-that is not in Rust yet: speech and voice providers, phone calls and the
-multi-agent team runner.
+Also ready: `/stt <audio-file>`, `/mic [seconds] [--send]`, `/call <number>
+[:: first message] --yes` and `/team <objective>`. Speech uses Gemini or
+ElevenLabs with the key from the encrypted vault (`voice:gemini`,
+`voice:elevenlabs`). `/mic` records the default microphone with `cpal` as mono
+16-bit 16 kHz WAV (0.5 to 120 s) and `--send` passes the transcript to the
+agent. `/team` runs the needed specialist roles through `loop-agent`, writes
+the `operator_tasks`, `operator_task_events` and `operator_notifications` rows
+and prints the report. No slash command is left `later`.
 
 Parts that still say "not ported" in the Rust CLI:
 - `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition` and
@@ -371,7 +376,10 @@ quarantine folder is refused.
 1. Open the chat screen in a real terminal, and fix what that run shows.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
-3. Port the commands that are still `later`, as their backends arrive.
+3. Port the subcommands that still say "not ported", as their backends
+   arrive (provider test, tasks pause/resume/run, workflows run, code
+   plan/preview/apply/run, record replay, voice say/voices/test, image
+   generation, mcp run/test).
 4. Add Loop-Dive as a small always-on-top window.
 
 The Python backend stays the running product until the Rust CLI and GUI pass

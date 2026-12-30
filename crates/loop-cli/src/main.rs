@@ -26,6 +26,7 @@ use tracing_subscriber::EnvFilter;
 mod computer;
 mod plan;
 mod schedule;
+mod team;
 mod vault;
 mod voice;
 
@@ -1098,6 +1099,65 @@ async fn slash(
                 }
             }
         }
+        "mic" => {
+            let tokens: Vec<&str> = args.split_whitespace().collect();
+            let send = tokens.contains(&"--send");
+            let rest: Vec<&str> = tokens.iter().copied().filter(|t| *t != "--send").collect();
+            let seconds = match rest.first() {
+                Some(raw) => match raw.parse::<f64>() {
+                    Ok(value) if value.is_finite() => value,
+                    _ => {
+                        println!("Usage: /mic [seconds] [--send]");
+                        return Ok(Slash::Keep);
+                    }
+                },
+                None => 5.0,
+            };
+            let recorded = match tokio::task::spawn_blocking(move || {
+                voice::record_microphone(seconds)
+            })
+            .await
+            {
+                Ok(Ok(audio)) => audio,
+                Ok(Err(e)) => {
+                    println!("error: {e}");
+                    return Ok(Slash::Keep);
+                }
+                Err(e) => {
+                    println!("error: recording task failed: {e}");
+                    return Ok(Slash::Keep);
+                }
+            };
+            let paths = LoopPaths::discover();
+            let text =
+                match voice::transcribe_bytes(&paths, &recorded.wav, &recorded.filename).await {
+                    Ok(text) => text,
+                    Err(e) => {
+                        println!("error: {e}");
+                        return Ok(Slash::Keep);
+                    }
+                };
+            println!(
+                "Heard ({}s): {}",
+                recorded.duration,
+                if text.is_empty() {
+                    "(no speech detected)"
+                } else {
+                    text.as_str()
+                }
+            );
+            if send && !text.trim().is_empty() {
+                match stream_reply(chat, &text).await {
+                    Ok(answer) => {
+                        transcript.push((text, answer));
+                    }
+                    Err(e) => println!("\nSending to the agent failed: {e}"),
+                }
+            } else if !send {
+                println!("\nAdd `--send` to pass the transcript to the agent.");
+            }
+        }
+        "team" => team::team_command(&args).await,
         "call" => {
             let raw = args.trim();
             if raw.is_empty() {
@@ -2241,7 +2301,7 @@ async fn voice_command(args: &str) {
                 "stt model   {}",
                 json_text(&cfg, "stt_model", "gemini-2.5-flash")
             );
-            println!("API key     kept in the encrypted vault; the Rust CLI does not read it");
+            println!("API key     kept in the encrypted vault");
             println!("\n/voice on and /voice off save the mode. /voice say, voices and test need the voice provider; not ported to Rust yet.");
         }
         "voices" | "say" | "test" => {
@@ -4317,7 +4377,7 @@ async fn tool(root: Option<PathBuf>, yes: bool, action: ToolAction) -> Result<()
     Ok(())
 }
 
-async fn build_client(
+pub(crate) async fn build_client(
     db_path: &Path,
     provider_id: Option<&str>,
     base_url: Option<&str>,

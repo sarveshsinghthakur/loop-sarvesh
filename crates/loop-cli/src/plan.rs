@@ -268,7 +268,7 @@ fn pending_approval(steps: &[serde_json::Value]) -> bool {
     })
 }
 
-async fn add_event(
+pub(crate) async fn add_event(
     store: &loop_storage::Store,
     task_id: &str,
     kind: &str,

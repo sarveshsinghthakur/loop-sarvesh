@@ -35,3 +35,4 @@ windows.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+cpal = "0.18.2"
