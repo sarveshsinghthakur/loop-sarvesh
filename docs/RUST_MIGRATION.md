@@ -286,9 +286,11 @@ agent step call is not tested against a live provider in the migration
 checks.
 
 Parts that still say "not ported" in the Rust CLI:
-- `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition` and
-  `loop` steps. `browser` and `open` steps need computer use. A macro with
-  those steps fails with that message and marks its task FAILED.
+- `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition`,
+  `loop` and `open` steps. An `open` step uses the same local computer rules
+  as `/computer open` (local computer use must be on, and the run needs
+  `--approve`). A `browser` step needs the Python browser runtime; a macro with
+  one fails with that message and marks its task FAILED.
 - `/record save` writes a workflow row. `/record replay` needs the browser
   engine and is not ported. A saved recording runs with `/workflow run` as far
   as its `browser` step, which reports that it is not ported.

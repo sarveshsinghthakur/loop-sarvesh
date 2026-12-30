@@ -2731,10 +2731,18 @@ async fn run_macro_steps(
     for step in steps {
         let kind = step.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
-            "browser" | "open" => {
-                return Err(format!(
-                    "{kind} steps need computer use; not ported to the Rust CLI yet"
-                ));
+            "open" => {
+                let target = macro_interpolate(
+                    step.get("target").and_then(|v| v.as_str()).unwrap_or(""),
+                    context,
+                )?;
+                let value = crate::computer::open_target(store, &target, approved).await?;
+                outputs.push(value);
+            }
+            "browser" => {
+                return Err(
+                    "browser steps need computer use; not ported to the Rust CLI yet".to_string(),
+                );
             }
             "wait" => {
                 let seconds = step

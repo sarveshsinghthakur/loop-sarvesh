@@ -900,7 +900,7 @@ pub async fn computer_command(args: &str) {
             }
         }
         "open" => {
-            computer_open(&store, raw, &tokens, enabled, &folders).await;
+            computer_open(&store, raw, &tokens, enabled).await;
         }
         "screenshot" => {
             computer_screenshot(&store, enabled, screenshots).await;
@@ -1100,13 +1100,110 @@ async fn computer_profiles(store: &loop_storage::Store, raw: &str, tokens: &[&st
     }
 }
 
-async fn computer_open(
+/// Open a URL or app target, same rules as `LocalRuntime.open_target`.
+/// Needs local computer use enabled and explicit approval.
+pub(crate) async fn open_target(
     store: &loop_storage::Store,
-    raw: &str,
-    tokens: &[&str],
-    enabled: bool,
-    folders: &[String],
-) {
+    target: &str,
+    approved: bool,
+) -> Result<serde_json::Value, String> {
+    let cfg = json_setting(store, "computer_permissions").await;
+    let enabled = cfg
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !enabled {
+        return Err("Local computer use is off. Enable it with `/computer on` first.".to_string());
+    }
+    let folders = list_of(&cfg, "folders");
+    let target = target
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_string();
+    if target.is_empty() {
+        return Err("Nothing to open".to_string());
+    }
+    if !approved {
+        return Err(format!(
+            "Approval needed: Opening `{target}` needs explicit approval."
+        ));
+    }
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = target.split_once("://").map(|(_, r)| r).unwrap_or("");
+        let host = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if host.is_empty() {
+            return Err("The URL has no host name".to_string());
+        }
+        match open_with_shell(&target) {
+            Ok(()) => {
+                audit(
+                    store,
+                    "computer",
+                    "local.open_url",
+                    &serde_json::json!({ "target": target, "ok": true }),
+                )
+                .await;
+                Ok(serde_json::json!({ "ok": true, "kind": "url", "target": target }))
+            }
+            Err(e) => {
+                audit(
+                    store,
+                    "computer",
+                    "local.open_url",
+                    &serde_json::json!({ "target": target, "ok": false }),
+                )
+                .await;
+                Err(e)
+            }
+        }
+    } else {
+        let path = Path::new(&target);
+        let exe = if path.is_file() {
+            if !path_allowed(path, &folders) {
+                return Err(format!("'{target}' is outside the allowlisted folders."));
+            }
+            target.clone()
+        } else {
+            resolve_app(&target)?
+        };
+        let started = if cfg!(windows) && !path.is_file() && !Path::new(&exe).is_file() {
+            // A resolved command on PATH (for example `notepad`).
+            Command::new(&exe)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else {
+            open_with_shell(&exe)
+        };
+        match started {
+            Ok(()) => {
+                audit(
+                    store,
+                    "computer",
+                    "local.open_app",
+                    &serde_json::json!({ "target": target, "exe": exe }),
+                )
+                .await;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "kind": "app",
+                    "target": target,
+                    "exe": exe
+                }))
+            }
+            Err(e) => Err(format!("Could not start '{exe}': {e}")),
+        }
+    }
+}
+
+async fn computer_open(store: &loop_storage::Store, raw: &str, tokens: &[&str], enabled: bool) {
     if tokens.len() < 2 {
         println!("Usage: /computer open <target> --approve");
         return;
@@ -1130,89 +1227,9 @@ async fn computer_open(
         println!("**Approval needed.** Opening `{target}` needs explicit approval.\n\nRun `/computer open {target} --approve` to open it.");
         return;
     }
-    let lower = target.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        let rest = target.split_once("://").map(|(_, r)| r).unwrap_or("");
-        let host = rest
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if host.is_empty() {
-            println!("The URL has no host name");
-            return;
-        }
-        match open_with_shell(&target) {
-            Ok(()) => {
-                audit(
-                    store,
-                    "computer",
-                    "local.open_url",
-                    &serde_json::json!({ "target": target, "ok": true }),
-                )
-                .await;
-                println!("Opened `{target}`.");
-            }
-            Err(e) => {
-                audit(
-                    store,
-                    "computer",
-                    "local.open_url",
-                    &serde_json::json!({ "target": target, "ok": false }),
-                )
-                .await;
-                println!("{e}");
-            }
-        }
-        return;
-    }
-    let path = Path::new(&target);
-    let exe = if path.is_file() {
-        if !path_allowed(path, folders) {
-            println!("'{target}' is outside the allowlisted folders.");
-            return;
-        }
-        target.clone()
-    } else {
-        match resolve_app(&target) {
-            Ok(exe) => exe,
-            Err(e) => {
-                println!("{e}");
-                return;
-            }
-        }
-    };
-    if cfg!(windows) && !path.is_file() && !Path::new(&exe).is_file() {
-        // A resolved command on PATH (for example `notepad`).
-        let started = Command::new(&exe).spawn();
-        match started {
-            Ok(_) => {
-                audit(
-                    store,
-                    "computer",
-                    "local.open_app",
-                    &serde_json::json!({ "target": target, "exe": exe }),
-                )
-                .await;
-                println!("Opened `{target}`.");
-            }
-            Err(e) => println!("Could not start '{exe}': {e}"),
-        }
-        return;
-    }
-    match open_with_shell(&exe) {
-        Ok(()) => {
-            audit(
-                store,
-                "computer",
-                "local.open_app",
-                &serde_json::json!({ "target": target, "exe": exe }),
-            )
-            .await;
-            println!("Opened `{target}`.");
-        }
-        Err(e) => println!("Could not start '{exe}': {e}"),
+    match open_target(store, &target, approved).await {
+        Ok(_) => println!("Opened `{target}`."),
+        Err(e) => println!("{e}"),
     }
 }
 
