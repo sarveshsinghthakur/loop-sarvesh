@@ -229,7 +229,8 @@ remove, enable, disable), `/code analyze`, `/theme` (list, set, show), `/voice`
 stop, add, save, list, show, script, instruction), `/macro` (list, show,
 create, delete, run), `/schedule` (list, parse, pause, resume, delete, run) and
 `/computer` (status, permissions, on, off, stop, url, app, folder, screenshots,
-applications) and `/plan` (new plan, show, approve).
+applications, profiles, windows, open, screenshot, local, inspect) and `/plan`
+(new plan, show, approve).
 
 Still `later` (4): `/stt`, `/mic`, `/call`, `/team`. Each one needs a backend
 that is not in Rust yet: speech and voice providers, phone calls and the
@@ -243,12 +244,16 @@ Parts that still say "not ported" in the Rust CLI:
   workflow need the browser engine.
 - `/schedule` parses requests with the same rules as `nl.py` and computes the
   next run time in the named timezone. `/schedule run` runs `reminder` tasks
-  only; `scan`, `report`, `workflow` and `agent` tasks fail with a clear
+  and `report` tasks (a summary of the saved scan, finding, quarantine and
+  remediation rows); `scan`, `workflow` and `agent` tasks fail with a clear
   message and nothing runs. The background scheduler loop is not ported: a
   saved task runs only when `/schedule run` or the Python app runs it.
-- `/computer` reads and writes the shared `computer_permissions` setting.
-  Screenshots, window list, opening apps, browser runs, plans and profiles
-  need the Python computer runtime.
+- `/computer` reads and writes the shared `computer_permissions` setting,
+  the saved profiles in `operator_profiles` and the shared `operator_context`
+  setting. It lists visible windows, opens an approved URL or allowlisted app,
+  and saves a screenshot (with consent) to the data folder's `screenshots`.
+  Browser runs, browser plans and browser control need the Python computer
+  runtime; they are not ported.
 - `/plan <objective>` builds the plan with the same deterministic rules as
   `planner.py` and writes the `operator_tasks`, `operator_task_events` and
   `operator_notifications` rows. `/plan show` and `/plan approve` mark steps

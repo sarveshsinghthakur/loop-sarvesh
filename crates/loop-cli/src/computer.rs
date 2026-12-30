@@ -1,12 +1,70 @@
-//! `/computer` — saved computer permissions.
+//! `/computer` — local computer permissions, profiles and runtime.
 //!
-//! Ports the permission part of `backend/computer/permissions.py` and the
-//! `status`, `permissions`, `on`, `off`, `stop`, `url`, `app`, `folder`,
-//! `screenshots` and `applications` subcommands of `_cmd_computer`.
-//! Screenshots, window listing, opening apps, browser runs and saved profiles
-//! need the Python computer runtime; they are not ported.
+//! Ports `backend/computer/permissions.py`, `local_runtime.py`, the profile
+//! part of `backend/operator/context.py` and the `status`, `permissions`, `on`,
+//! `off`, `stop`, `url`, `app`, `folder`, `screenshots`, `applications`,
+//! `profiles`, `windows`, `open`, `screenshot`, `local` and `inspect`
+//! subcommands of `_cmd_computer`. Browser plans and runs need the Python
+//! browser runtime; they are not ported.
 
-use crate::{json_setting, read_db, write_db};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use loop_core::LoopPaths;
+
+use crate::{db_now, json_setting, new_hex_id, read_db, sql_text, write_db};
+
+const SECRET_WORDS: [&str; 12] = [
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "otp",
+    "cvv",
+    "card",
+    "ssn",
+    "credential",
+    "private_key",
+];
+
+const APP_ALIASES: [(&str, &[&str]); 16] = [
+    ("chrome", &["chrome", "Google Chrome"]),
+    ("google chrome", &["chrome", "Google Chrome"]),
+    ("edge", &["msedge", "Microsoft Edge"]),
+    ("firefox", &["firefox", "Firefox"]),
+    ("notepad", &["notepad", "Notepad"]),
+    ("word", &["winword", "Microsoft Word"]),
+    ("microsoft word", &["winword", "Microsoft Word"]),
+    ("excel", &["excel", "Microsoft Excel"]),
+    ("powerpoint", &["powerpnt", "Microsoft PowerPoint"]),
+    ("calculator", &["calc", "Calculator"]),
+    ("explorer", &["explorer", "File Explorer"]),
+    ("vscode", &["code", "Visual Studio Code"]),
+    ("vs code", &["code", "Visual Studio Code"]),
+    ("terminal", &["wt", "Windows Terminal"]),
+    ("cmd", &["cmd"]),
+    ("paint", &["mspaint", "Paint"]),
+];
+
+const CAPTURE_PS1: &str = r#"param([string]$OutFile)
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+$gfx = [System.Drawing.Graphics]::FromImage($bmp)
+try {
+    $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+    $bmp.Save($OutFile, [System.Drawing.Imaging.ImageFormat]::Png)
+} finally {
+    $gfx.Dispose()
+    $bmp.Dispose()
+}
+"#;
+
+const WINDOWS_PS1: &str = "Get-Process | Where-Object { $_.MainWindowTitle } | \
+Select-Object Id,ProcessName,MainWindowTitle | ConvertTo-Json -Compress";
 
 fn list_of(cfg: &serde_json::Map<String, serde_json::Value>, key: &str) -> Vec<String> {
     cfg.get(key)
@@ -35,8 +93,520 @@ fn print_list(label: &str, items: &[String], empty: &str) {
     println!("{label}: {text}");
 }
 
+fn looks_secret(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    SECRET_WORDS.iter().any(|w| low.contains(w))
+}
+
+fn json_literal(value: &serde_json::Value) -> String {
+    sql_text(&value.to_string())
+}
+
+async fn audit(store: &loop_storage::Store, actor: &str, action: &str, detail: &serde_json::Value) {
+    let sql = format!(
+        "insert into audit_log (id, actor, action, detail, created_at) values ({}, {}, {}, {}, {})",
+        sql_text(&new_hex_id()),
+        sql_text(actor),
+        sql_text(action),
+        json_literal(detail),
+        sql_text(&db_now())
+    );
+    let _ = store.execute(&sql).await;
+}
+
+// ------------------------------------------------------------------ context
+
+async fn load_context(store: &loop_storage::Store) -> serde_json::Map<String, serde_json::Value> {
+    let mut merged = serde_json::Map::new();
+    for (key, value) in [
+        ("apps", serde_json::json!([])),
+        ("folders", serde_json::json!([])),
+        ("urls", serde_json::json!([])),
+        ("browser", serde_json::json!("")),
+        ("workspace", serde_json::json!("")),
+        ("projects", serde_json::json!([])),
+        ("patterns", serde_json::json!([])),
+        ("notes", serde_json::json!([])),
+    ] {
+        merged.insert(key.into(), value);
+    }
+    for (key, value) in json_setting(store, "operator_context").await {
+        merged.insert(key, value);
+    }
+    for key in ["apps", "folders", "urls", "projects", "patterns", "notes"] {
+        let list: Vec<String> = merged
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|v| v.as_str().unwrap_or("").to_string())
+                    .filter(|s| !s.trim().is_empty() && !looks_secret(s))
+                    .collect()
+            })
+            .unwrap_or_default();
+        merged.insert(key.into(), serde_json::json!(list));
+    }
+    for key in ["browser", "workspace"] {
+        let mut text = merged
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if looks_secret(&text) {
+            text.clear();
+        }
+        merged.insert(key.into(), serde_json::Value::String(text));
+    }
+    merged
+}
+
+async fn save_context(
+    store: &loop_storage::Store,
+    current: serde_json::Map<String, serde_json::Value>,
+    values: &serde_json::Map<String, serde_json::Value>,
+    audit_keys: &[String],
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut next = current;
+    for (key, value) in values {
+        if ![
+            "apps",
+            "folders",
+            "urls",
+            "browser",
+            "workspace",
+            "projects",
+            "patterns",
+            "notes",
+        ]
+        .contains(&key.as_str())
+        {
+            continue;
+        }
+        if ["apps", "folders", "urls", "projects", "patterns", "notes"].contains(&key.as_str()) {
+            let list: Vec<String> = value
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|v| v.as_str().unwrap_or("").trim().to_string())
+                        .filter(|s| !s.is_empty() && !looks_secret(s))
+                        .collect()
+                })
+                .unwrap_or_default();
+            next.insert(key.clone(), serde_json::json!(sorted_unique(list)));
+        } else {
+            let text = value.as_str().unwrap_or("").trim().to_string();
+            if looks_secret(&text) {
+                return Err("Refusing to store credential-like text in computer memory".into());
+            }
+            next.insert(key.clone(), serde_json::Value::String(text));
+        }
+    }
+    let text = serde_json::Value::Object(next.clone()).to_string();
+    store
+        .set_setting("operator_context", &text)
+        .await
+        .map_err(|e| e.to_string())?;
+    audit(
+        store,
+        "operator",
+        "operator.context.update",
+        &serde_json::json!({ "keys": audit_keys }),
+    )
+    .await;
+    Ok(next)
+}
+
+// ----------------------------------------------------------------- profiles
+
+struct Profile {
+    id: String,
+    name: String,
+    kind: String,
+    browser: String,
+    workspace: String,
+    apps: Vec<String>,
+    folders: Vec<String>,
+    urls: Vec<String>,
+}
+
+fn list_profiles(rows: &[Vec<String>]) -> Vec<Profile> {
+    let parse_list = |text: &str| -> Vec<String> {
+        serde_json::from_str::<Vec<String>>(text).unwrap_or_default()
+    };
+    rows.iter()
+        .map(|r| Profile {
+            id: r.first().cloned().unwrap_or_default(),
+            name: r.get(1).cloned().unwrap_or_default(),
+            kind: r.get(2).cloned().unwrap_or_default(),
+            browser: r.get(3).cloned().unwrap_or_default(),
+            workspace: r.get(4).cloned().unwrap_or_default(),
+            apps: parse_list(r.get(5).map(String::as_str).unwrap_or("[]")),
+            folders: parse_list(r.get(6).map(String::as_str).unwrap_or("[]")),
+            urls: parse_list(r.get(7).map(String::as_str).unwrap_or("[]")),
+        })
+        .collect()
+}
+
+async fn fetch_profiles(store: &loop_storage::Store) -> Vec<Profile> {
+    let rows = store
+        .query_text(
+            "select id, name, kind, coalesce(browser,''), coalesce(workspace,''), \
+             coalesce(apps,'[]'), coalesce(folders,'[]'), coalesce(urls,'[]') \
+             from operator_profiles order by name",
+        )
+        .await
+        .unwrap_or_default();
+    list_profiles(&rows)
+}
+
+fn find_profile<'a>(profiles: &'a [Profile], reference: &str) -> Option<&'a Profile> {
+    let low = reference.to_ascii_lowercase();
+    profiles
+        .iter()
+        .find(|p| p.id == reference)
+        .or_else(|| profiles.iter().find(|p| p.id.starts_with(reference)))
+        .or_else(|| profiles.iter().find(|p| p.name.to_ascii_lowercase() == low))
+}
+
+// ------------------------------------------------------------ local runtime
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(|e| e.to_ascii_lowercase())
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        for ext in &exts {
+            let mut with_ext = candidate.clone().into_os_string();
+            with_ext.push(ext);
+            let with_ext = PathBuf::from(with_ext);
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
+        }
+    }
+    None
+}
+
+fn powershell() -> Option<PathBuf> {
+    if cfg!(windows) {
+        find_in_path("powershell.exe").or_else(|| find_in_path("powershell"))
+    } else {
+        find_in_path("pwsh")
+    }
+}
+
+fn screenshot_backend() -> String {
+    if powershell().is_some() {
+        return "powershell".into();
+    }
+    for tool in ["scrot", "gnome-screenshot", "import", "grim"] {
+        if find_in_path(tool).is_some() {
+            return tool.into();
+        }
+    }
+    String::new()
+}
+
+fn window_backend() -> String {
+    if powershell().is_some() {
+        return "powershell".into();
+    }
+    if find_in_path("wmctrl").is_some() {
+        return "wmctrl".into();
+    }
+    String::new()
+}
+
+fn path_allowed(path: &Path, folders: &[String]) -> bool {
+    let Ok(target) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    for folder in folders {
+        let Ok(root) = std::fs::canonicalize(folder) else {
+            continue;
+        };
+        if target == root || target.starts_with(&root) {
+            return true;
+        }
+    }
+    false
+}
+
+fn list_windows_raw() -> Result<Vec<(String, String, String)>, String> {
+    if let Some(ps) = powershell() {
+        let output = Command::new(ps)
+            .args(["-NoProfile", "-Command", WINDOWS_PS1])
+            .output()
+            .map_err(|e| format!("Window listing failed: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Window listing failed: {}",
+                err.trim().chars().take(300).collect::<String>()
+            ));
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+            format!(
+                "Window listing returned non-JSON output: {}",
+                raw.chars().take(200).collect::<String>()
+            )
+        })?;
+        let items: Vec<&serde_json::Value> = match &value {
+            serde_json::Value::Array(list) => list.iter().collect(),
+            other => vec![other],
+        };
+        return Ok(items
+            .into_iter()
+            .filter_map(|row| {
+                let title = row
+                    .get("MainWindowTitle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if title.is_empty() {
+                    return None;
+                }
+                let id = match row.get("Id") {
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let app = row
+                    .get("ProcessName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Some((id, app, title))
+            })
+            .collect());
+    }
+    if find_in_path("wmctrl").is_some() {
+        let output = Command::new("wmctrl")
+            .arg("-lp")
+            .output()
+            .map_err(|e| format!("Window listing failed: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Window listing failed: {}",
+                err.trim().chars().take(300).collect::<String>()
+            ));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.splitn(4, char::is_whitespace).collect();
+            if parts.len() == 4 {
+                rows.push((
+                    parts[0].to_string(),
+                    parts[2].to_string(),
+                    parts[3].trim().to_string(),
+                ));
+            }
+        }
+        return Ok(rows);
+    }
+    Err("No window-listing backend found. Install wmctrl (Linux) or run LOOP on Windows with PowerShell.".into())
+}
+
+fn open_with_shell(target: &str) -> Result<(), String> {
+    let status = if cfg!(windows) {
+        Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .status()
+    } else if find_in_path("xdg-open").is_some() {
+        Command::new("xdg-open").arg(target).status()
+    } else {
+        return Err("No browser accepted the URL on this machine.".into());
+    };
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err("No browser accepted the URL on this machine.".into()),
+    }
+}
+
+fn resolve_app(raw: &str) -> Result<String, String> {
+    let raw = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+    if raw.is_empty() {
+        return Err("An application name is required".into());
+    }
+    if Path::new(&raw).is_file() {
+        return Ok(raw);
+    }
+    let candidates: Vec<&str> = APP_ALIASES
+        .iter()
+        .find(|(key, _)| *key == raw.to_ascii_lowercase())
+        .map(|(_, list)| list.to_vec())
+        .unwrap_or_else(|| vec![raw.as_str()]);
+    for candidate in &candidates {
+        if let Some(exe) = find_in_path(candidate) {
+            return Ok(exe.display().to_string());
+        }
+    }
+    if cfg!(windows) {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let program = std::env::var("PROGRAMFILES").unwrap_or_default();
+        let program86 = std::env::var("PROGRAMFILES(X86)").unwrap_or_default();
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
+        let known: [(&str, Vec<String>); 8] = [
+            (
+                "chrome",
+                vec![
+                    format!("{program}/Google/Chrome/Application/chrome.exe"),
+                    format!("{program86}/Google/Chrome/Application/chrome.exe"),
+                    format!("{local}/Google/Chrome/Application/chrome.exe"),
+                ],
+            ),
+            (
+                "edge",
+                vec![
+                    format!("{program86}/Microsoft/Edge/Application/msedge.exe"),
+                    format!("{program}/Microsoft/Edge/Application/msedge.exe"),
+                ],
+            ),
+            (
+                "firefox",
+                vec![
+                    format!("{program}/Mozilla Firefox/firefox.exe"),
+                    format!("{program86}/Mozilla Firefox/firefox.exe"),
+                ],
+            ),
+            (
+                "word",
+                vec![
+                    format!("{program}/Microsoft Office/root/Office16/WINWORD.EXE"),
+                    format!("{program86}/Microsoft Office/root/Office16/WINWORD.EXE"),
+                ],
+            ),
+            (
+                "excel",
+                vec![
+                    format!("{program}/Microsoft Office/root/Office16/EXCEL.EXE"),
+                    format!("{program86}/Microsoft Office/root/Office16/EXCEL.EXE"),
+                ],
+            ),
+            (
+                "powerpoint",
+                vec![
+                    format!("{program}/Microsoft Office/root/Office16/POWERPNT.EXE"),
+                    format!("{program86}/Microsoft Office/root/Office16/POWERPNT.EXE"),
+                ],
+            ),
+            ("notepad", vec![format!("{windir}/System32/notepad.exe")]),
+            (
+                "vscode",
+                vec![
+                    format!("{local}/Programs/Microsoft VS Code/Code.exe"),
+                    format!("{program}/Microsoft VS Code/Code.exe"),
+                ],
+            ),
+        ];
+        let lower_candidates: Vec<String> =
+            candidates.iter().map(|c| c.to_ascii_lowercase()).collect();
+        for (key, paths) in &known {
+            if raw.to_ascii_lowercase() == *key || lower_candidates.iter().any(|c| c == key) {
+                for path in paths {
+                    if Path::new(path).is_file() {
+                        return Ok(path.clone());
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Application '{raw}' was not found. Install it or use its full path."
+    ))
+}
+
+fn take_screenshot(destination: &Path) -> Result<String, String> {
+    let backend = screenshot_backend();
+    if backend == "powershell" {
+        let ps = powershell().ok_or_else(|| "PowerShell is not available.".to_string())?;
+        let script = std::env::temp_dir().join(format!("loop-capture-{}.ps1", new_hex_id()));
+        std::fs::write(&script, CAPTURE_PS1).map_err(|e| format!("Screenshot failed: {e}"))?;
+        let output = Command::new(ps)
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .arg("-OutFile")
+            .arg(destination)
+            .output();
+        let _ = std::fs::remove_file(&script);
+        let output = output.map_err(|e| format!("Screenshot failed: {e}"))?;
+        if !output.status.success() || !destination.is_file() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let text = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            return Err(format!(
+                "Screenshot failed: {}",
+                text.chars().take(300).collect::<String>()
+            ));
+        }
+        return Ok(backend);
+    }
+    let mut command = match backend.as_str() {
+        "scrot" => {
+            let mut c = Command::new("scrot");
+            c.args(["-o"]);
+            c
+        }
+        "gnome-screenshot" => {
+            let mut c = Command::new("gnome-screenshot");
+            c.args(["-f"]);
+            c
+        }
+        "import" => {
+            let mut c = Command::new("import");
+            c.args(["-window", "root"]);
+            c
+        }
+        "grim" => Command::new("grim"),
+        _ => {
+            return Err(
+                "No screenshot backend found. Install scrot, gnome-screenshot, ImageMagick or grim (Linux), or run LOOP on Windows with PowerShell."
+                    .into(),
+            )
+        }
+    };
+    let output = command
+        .arg(destination)
+        .output()
+        .map_err(|e| format!("Screenshot failed: {e}"))?;
+    if !output.status.success() || !destination.is_file() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Screenshot failed: {}",
+            stderr.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    Ok(backend)
+}
+
+// ------------------------------------------------------------------ command
+
 /// Save one or more fields of `computer_permissions` and print a summary.
-async fn update(args: &[&str], values: serde_json::Map<String, serde_json::Value>, message: &str) {
+async fn update(values: serde_json::Map<String, serde_json::Value>, message: &str) {
     let Some(store) = write_db().await else {
         println!("Could not open the database for writing.");
         return;
@@ -54,10 +624,9 @@ async fn update(args: &[&str], values: serde_json::Map<String, serde_json::Value
         Ok(()) => println!("{message}"),
         Err(e) => println!("error: {e}"),
     }
-    let _ = args;
 }
 
-/// Handle `/computer [status | on [site...] | off | stop | url <site> | app <name> | folder <path> | screenshots on|off | permissions | applications]`.
+/// Handle `/computer [status | on [site...] | off | stop | url <site> | app <name> | folder <path> | screenshots on|off | permissions | applications | profiles ... | windows | open <target> --approve | screenshot | local | inspect]`.
 pub async fn computer_command(args: &str) {
     let raw = args.trim();
     let tokens: Vec<&str> = raw.split_whitespace().collect();
@@ -93,9 +662,17 @@ pub async fn computer_command(args: &str) {
             print_list("- App allowlist", &apps, "—");
             print_list("- Folder allowlist", &folders, "—");
             print_list("- URL trusted sites (optional)", &urls, "any (no restriction)");
-            println!("- Screenshot backend: not checked by the Rust CLI");
-            println!("- Window backend: not checked by the Rust CLI");
-            println!("- Browser automation: needs the Python computer runtime; not ported to Rust yet");
+            let shot = screenshot_backend();
+            let win = window_backend();
+            println!(
+                "- Screenshot backend: {}",
+                if shot.is_empty() { "not available" } else { &shot }
+            );
+            println!(
+                "- Window backend: {}",
+                if win.is_empty() { "not available" } else { &win }
+            );
+            println!("- Browser automation: browser plans and runs need the Python computer runtime; not ported to Rust yet");
             println!();
             println!("Enable with `/computer on` (optionally followed by trusted sites) · add apps with `/computer app <name>` · allow screenshots with `/computer screenshots on`.");
         }
@@ -112,6 +689,89 @@ pub async fn computer_command(args: &str) {
                 Err(e) => println!("error: {e}"),
             }
         }
+        "local" => {
+            let shot = screenshot_backend();
+            let win = window_backend();
+            let paths = LoopPaths::discover();
+            let value = serde_json::json!({
+                "adapter": "local",
+                "platform": if cfg!(windows) { "win32" } else { std::env::consts::OS },
+                "permissions": {
+                    "enabled": enabled,
+                    "apps": apps,
+                    "folders": folders,
+                    "urls": urls,
+                    "allow_screenshots": screenshots,
+                },
+                "capabilities": {
+                    "screenshot": shot,
+                    "windows": win,
+                    "platform": if cfg!(windows) { "win32" } else { std::env::consts::OS },
+                    "available": !shot.is_empty() || !win.is_empty(),
+                },
+                "available": !shot.is_empty() || !win.is_empty(),
+                "screenshots_dir": paths.root.join("screenshots").display().to_string(),
+            });
+            match serde_json::to_string_pretty(&value) {
+                Ok(text) => println!("{text}"),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "inspect" => {
+            let shot = screenshot_backend();
+            let win = window_backend();
+            let context = load_context(&store).await;
+            let mut windows: Vec<(String, String, String)> = Vec::new();
+            let mut windows_error = String::new();
+            if enabled {
+                match list_windows_raw() {
+                    Ok(rows) => windows = rows,
+                    Err(e) => windows_error = e,
+                }
+            }
+            println!("Computer state");
+            println!("- Enabled: {}", if enabled { "yes" } else { "no" });
+            println!("- Browser runs: off · allowlist: {}", {
+                let list = sorted_unique(urls.clone());
+                if list.is_empty() {
+                    "—".to_string()
+                } else {
+                    list.join(", ")
+                }
+            });
+            println!(
+                "- Screenshot backend: {}",
+                if shot.is_empty() { "unavailable" } else { &shot }
+            );
+            println!(
+                "- Window backend: {}",
+                if win.is_empty() { "unavailable" } else { &win }
+            );
+            if windows_error.is_empty() {
+                println!("- Windows: {}", windows.len());
+            } else {
+                println!("- Windows: unavailable ({windows_error})");
+            }
+            let workspace = context
+                .get("workspace")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let browser = context
+                .get("browser")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            println!(
+                "- Workspace: {}",
+                if workspace.is_empty() { "—" } else { workspace }
+            );
+            println!(
+                "- Browser: {}",
+                if browser.is_empty() { "—" } else { browser }
+            );
+            for (_, app, title) in windows.iter().take(15) {
+                println!("  - `{app}` · {title}");
+            }
+        }
         "on" | "enable" => {
             let mut next_urls = urls.clone();
             for target in tokens.iter().skip(1).filter(|t| !t.starts_with("--")) {
@@ -126,21 +786,18 @@ pub async fn computer_command(args: &str) {
             } else {
                 next_urls.join(", ")
             };
-            let message = format!(
-                "Local computer enabled. Trusted sites: {sites}\nBrowser runs stay off until the Python computer runtime runs; computer use in Rust is not ported yet."
-            );
-            update(&tokens, values, &message).await;
+            let message = format!("Local computer enabled. Trusted sites: {sites}");
+            update(values, &message).await;
         }
         "off" | "disable" => {
             let mut values = serde_json::Map::new();
             values.insert("enabled".into(), serde_json::Value::Bool(false));
-            update(&tokens, values, "Local computer disabled.").await;
+            update(values, "Local computer disabled.").await;
         }
         "stop" => {
             let mut values = serde_json::Map::new();
             values.insert("enabled".into(), serde_json::Value::Bool(false));
             update(
-                &tokens,
                 values,
                 "Emergency stop active. Computer use is disabled.",
             )
@@ -175,7 +832,6 @@ pub async fn computer_command(args: &str) {
                 ""
             };
             update(
-                &tokens,
                 values,
                 &format!("Added `{value}` to the {sub} allowlist.{extra}"),
             )
@@ -193,7 +849,6 @@ pub async fn computer_command(args: &str) {
             let mut values = serde_json::Map::new();
             values.insert("allow_screenshots".into(), serde_json::Value::Bool(on));
             update(
-                &tokens,
                 values,
                 if on {
                     "Screen capture allowed."
@@ -204,7 +859,11 @@ pub async fn computer_command(args: &str) {
             .await;
         }
         "applications" => {
-            let list = sorted_unique(apps);
+            let context = load_context(&store).await;
+            let context_apps = list_of(&context, "apps");
+            let mut list = apps.clone();
+            list.extend(context_apps);
+            let list = sorted_unique(list);
             println!("Authorized applications");
             if list.is_empty() {
                 println!("No applications authorized yet.");
@@ -214,13 +873,383 @@ pub async fn computer_command(args: &str) {
                 }
             }
             println!();
-            println!("Add one with `/computer app <name>`. Profile apps are not read by the Rust CLI.");
+            println!("Add one with `/computer app <name>`. Context apps come from saved profiles.");
         }
-        "screenshot" | "windows" | "open" | "profiles" | "inspect" | "plan" | "run" | "local" => {
-            println!("/computer {sub} needs the Python computer runtime; not ported to the Rust CLI yet. The Python app still has it.");
+        "profiles" => {
+            computer_profiles(&store, raw, &tokens).await;
+        }
+        "windows" => {
+            if !enabled {
+                println!("Local computer use is off. Enable it with `/computer on` first.");
+                return;
+            }
+            match list_windows_raw() {
+                Ok(rows) => {
+                    let detail = serde_json::json!({ "count": rows.len(), "ok": true });
+                    audit(&store, "computer", "local.windows", &detail).await;
+                    if rows.is_empty() {
+                        println!("No visible windows.");
+                    } else {
+                        println!("Visible windows");
+                        for (_, app, title) in &rows {
+                            println!("- `{app}` · {title}");
+                        }
+                    }
+                }
+                Err(e) => println!("{e}"),
+            }
+        }
+        "open" => {
+            computer_open(&store, raw, &tokens, enabled, &folders).await;
+        }
+        "screenshot" => {
+            computer_screenshot(&store, enabled, screenshots).await;
+        }
+        "plan" | "run" => {
+            println!("/computer {sub} needs the Python browser runtime; not ported to the Rust CLI yet. The Python app still has it.");
         }
         other => println!(
-            "Unknown /computer subcommand `{other}`. Try status, on, off, stop, url, app, folder, screenshots, permissions or applications."
+            "Unknown /computer subcommand `{other}`. Try status, on, off, stop, url, app, folder, screenshots, permissions, applications, profiles, windows, open, screenshot, local, inspect, plan or run."
         ),
+    }
+}
+
+async fn computer_profiles(store: &loop_storage::Store, raw: &str, tokens: &[&str]) {
+    let action = tokens
+        .get(1)
+        .map(|t| t.to_ascii_lowercase())
+        .unwrap_or_else(|| "list".to_string());
+    match action.as_str() {
+        "list" => {
+            let profiles = fetch_profiles(store).await;
+            if profiles.is_empty() {
+                println!("No computer profiles saved.");
+                return;
+            }
+            println!("Computer profiles");
+            for p in &profiles {
+                let short: String = p.id.chars().take(8).collect();
+                println!(
+                    "- `{short}` · {} ({}) · apps {} · urls {}",
+                    p.name,
+                    p.kind,
+                    p.apps.len(),
+                    p.urls.len()
+                );
+            }
+            println!();
+            println!("Create: `/computer profiles create <name> [:: kind]` · activate: `/computer profiles use <id>`.");
+        }
+        "create" => {
+            if tokens.len() <= 2 {
+                println!("Usage: `/computer profiles [list | create <name> [:: kind] | use <id> | show <id> | delete <id>]`");
+                return;
+            }
+            let rest_name = raw.splitn(3, char::is_whitespace).nth(2).unwrap_or("");
+            let (name, kind) = match rest_name.split_once("::") {
+                Some((name, kind)) => (name.trim(), {
+                    let k = kind.trim();
+                    if k.is_empty() {
+                        "custom"
+                    } else {
+                        k
+                    }
+                }),
+                None => (rest_name.trim(), "custom"),
+            };
+            if name.is_empty() {
+                println!("Profile create failed: A profile needs a name");
+                return;
+            }
+            if !["development", "research", "testing", "custom"].contains(&kind) {
+                println!("Profile create failed: kind must be development, research, testing or custom");
+                return;
+            }
+            if looks_secret(name) {
+                println!("Profile create failed: Refusing to store credential-like text in a profile");
+                return;
+            }
+            let Some(write_store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let id = new_hex_id();
+            let now = db_now();
+            let sql = format!(
+                "insert into operator_profiles (id, name, kind, browser, workspace, apps, folders, urls, settings, created_at, updated_at) values ({}, {}, {}, '', '', '[]', '[]', '[]', '{{}}', {}, {})",
+                sql_text(&id),
+                sql_text(name),
+                sql_text(kind),
+                sql_text(&now),
+                sql_text(&now)
+            );
+            match write_store.execute(&sql).await {
+                Ok(_) => {
+                    audit(
+                        &write_store,
+                        "operator",
+                        "operator.profile.create",
+                        &serde_json::json!({ "id": id, "name": name }),
+                    )
+                    .await;
+                    let short: String = id.chars().take(8).collect();
+                    println!(
+                        "Created profile `{short}` ({name}). Add apps and URLs in GUI → Computer → Profiles."
+                    );
+                }
+                Err(e) => println!("Profile create failed: {e}"),
+            }
+        }
+        "use" | "show" | "delete" => {
+            if tokens.len() <= 2 {
+                println!("Usage: `/computer profiles [list | create <name> [:: kind] | use <id> | show <id> | delete <id>]`");
+                return;
+            }
+            let reference = tokens[2];
+            let profiles = fetch_profiles(store).await;
+            let Some(profile) = find_profile(&profiles, reference) else {
+                println!("Profile not found.");
+                return;
+            };
+            match action.as_str() {
+                "show" => {
+                    let value = serde_json::json!({
+                        "id": profile.id,
+                        "name": profile.name,
+                        "kind": profile.kind,
+                        "browser": profile.browser,
+                        "workspace": profile.workspace,
+                        "apps": profile.apps,
+                        "folders": profile.folders,
+                        "urls": profile.urls,
+                    });
+                    match serde_json::to_string_pretty(&value) {
+                        Ok(text) => println!("{text}"),
+                        Err(e) => println!("error: {e}"),
+                    }
+                }
+                "delete" => {
+                    let Some(write_store) = write_db().await else {
+                        println!("Could not open the database for writing.");
+                        return;
+                    };
+                    let sql = format!(
+                        "delete from operator_profiles where id = {}",
+                        sql_text(&profile.id)
+                    );
+                    match write_store.execute(&sql).await {
+                        Ok(_) => {
+                            audit(
+                                &write_store,
+                                "operator",
+                                "operator.profile.delete",
+                                &serde_json::json!({ "id": profile.id }),
+                            )
+                            .await;
+                            println!("Deleted profile `{}`.", profile.name);
+                        }
+                        Err(e) => println!("Profile delete failed: {e}"),
+                    }
+                }
+                _ => {
+                    let Some(write_store) = write_db().await else {
+                        println!("Could not open the database for writing.");
+                        return;
+                    };
+                    let current = load_context(&write_store).await;
+                    let mut values = serde_json::Map::new();
+                    let union = |key: &str, extra: &[String]| {
+                        let mut list = list_of(&current, key);
+                        list.extend(extra.iter().cloned());
+                        sorted_unique(list)
+                    };
+                    values.insert(
+                        "apps".into(),
+                        serde_json::json!(union("apps", &profile.apps)),
+                    );
+                    values.insert(
+                        "folders".into(),
+                        serde_json::json!(union("folders", &profile.folders)),
+                    );
+                    values.insert(
+                        "urls".into(),
+                        serde_json::json!(union("urls", &profile.urls)),
+                    );
+                    values.insert(
+                        "browser".into(),
+                        serde_json::Value::String(profile.browser.clone()),
+                    );
+                    values.insert(
+                        "workspace".into(),
+                        serde_json::Value::String(profile.workspace.clone()),
+                    );
+                    let keys: Vec<String> = values.keys().cloned().collect();
+                    match save_context(&write_store, current, &values, &keys).await {
+                        Ok(_) => {
+                            println!("Activated profile `{}`.", profile.name);
+                            if !profile.apps.is_empty() || !profile.urls.is_empty() {
+                                println!("Nothing was opened. Use `/computer open <target> --approve` to restore an app or URL.");
+                            }
+                        }
+                        Err(e) => println!("Profile activate failed: {e}"),
+                    }
+                }
+            }
+        }
+        _ => println!("Usage: `/computer profiles [list | create <name> [:: kind] | use <id> | show <id> | delete <id>]`"),
+    }
+}
+
+async fn computer_open(
+    store: &loop_storage::Store,
+    raw: &str,
+    tokens: &[&str],
+    enabled: bool,
+    folders: &[String],
+) {
+    if tokens.len() < 2 {
+        println!("Usage: /computer open <target> --approve");
+        return;
+    }
+    if !enabled {
+        println!("Local computer use is off. Enable it with `/computer on` first.");
+        return;
+    }
+    let approved = tokens.contains(&"--approve");
+    let target = raw[tokens[0].len()..]
+        .replace("--approve", "")
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_string();
+    if target.is_empty() {
+        println!("Nothing to open");
+        return;
+    }
+    if !approved {
+        println!("**Approval needed.** Opening `{target}` needs explicit approval.\n\nRun `/computer open {target} --approve` to open it.");
+        return;
+    }
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = target.split_once("://").map(|(_, r)| r).unwrap_or("");
+        let host = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if host.is_empty() {
+            println!("The URL has no host name");
+            return;
+        }
+        match open_with_shell(&target) {
+            Ok(()) => {
+                audit(
+                    store,
+                    "computer",
+                    "local.open_url",
+                    &serde_json::json!({ "target": target, "ok": true }),
+                )
+                .await;
+                println!("Opened `{target}`.");
+            }
+            Err(e) => {
+                audit(
+                    store,
+                    "computer",
+                    "local.open_url",
+                    &serde_json::json!({ "target": target, "ok": false }),
+                )
+                .await;
+                println!("{e}");
+            }
+        }
+        return;
+    }
+    let path = Path::new(&target);
+    let exe = if path.is_file() {
+        if !path_allowed(path, folders) {
+            println!("'{target}' is outside the allowlisted folders.");
+            return;
+        }
+        target.clone()
+    } else {
+        match resolve_app(&target) {
+            Ok(exe) => exe,
+            Err(e) => {
+                println!("{e}");
+                return;
+            }
+        }
+    };
+    if cfg!(windows) && !path.is_file() && !Path::new(&exe).is_file() {
+        // A resolved command on PATH (for example `notepad`).
+        let started = Command::new(&exe).spawn();
+        match started {
+            Ok(_) => {
+                audit(
+                    store,
+                    "computer",
+                    "local.open_app",
+                    &serde_json::json!({ "target": target, "exe": exe }),
+                )
+                .await;
+                println!("Opened `{target}`.");
+            }
+            Err(e) => println!("Could not start '{exe}': {e}"),
+        }
+        return;
+    }
+    match open_with_shell(&exe) {
+        Ok(()) => {
+            audit(
+                store,
+                "computer",
+                "local.open_app",
+                &serde_json::json!({ "target": target, "exe": exe }),
+            )
+            .await;
+            println!("Opened `{target}`.");
+        }
+        Err(e) => println!("Could not start '{exe}': {e}"),
+    }
+}
+
+async fn computer_screenshot(store: &loop_storage::Store, enabled: bool, screenshots: bool) {
+    if !enabled {
+        println!("Local computer use is off. Enable it with `/computer on` first.");
+        return;
+    }
+    if !screenshots {
+        println!(
+            "Screen capture is not allowed. Turn on `allow_screenshots` in computer permissions."
+        );
+        return;
+    }
+    let paths = LoopPaths::discover();
+    let folder = paths.root.join("screenshots");
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        println!("Screenshot failed: {e}");
+        return;
+    }
+    let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S_%6f");
+    let target = folder.join(format!("screen_{stamp}.png"));
+    match take_screenshot(&target) {
+        Ok(backend) => {
+            audit(
+                store,
+                "computer",
+                "local.screenshot",
+                &serde_json::json!({
+                    "path": target.display().to_string(),
+                    "backend": backend,
+                    "ok": true,
+                }),
+            )
+            .await;
+            println!("Screenshot saved to `{}` ({backend}).", target.display());
+        }
+        Err(e) => println!("{e}"),
     }
 }

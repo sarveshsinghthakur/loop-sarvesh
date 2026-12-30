@@ -1178,7 +1178,7 @@ impl App {
                     self.start_refresh();
                 }
             });
-            ui.label("Local computer control (screenshots, input, browser) is not ported to Rust yet. Saved profiles and permissions are shown here.");
+            ui.label("Saved profiles and permissions are shown here. Local computer commands (windows, open, screenshot, profiles) run in the terminal with `loop-rs chat`. Browser control is not ported to Rust yet.");
             ui.strong("Permissions");
             self.draw_table(ui, "computer_permissions", &["setting", "value"], "");
             ui.separator();

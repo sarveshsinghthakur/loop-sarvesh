@@ -4,8 +4,8 @@
 //! `compute_next`) and the list / parse / pause / resume / delete parts of
 //! `backend/scheduling/service.py`. The background scheduler loop is not
 //! ported: tasks saved here run only when the Python app or `/schedule run`
-//! runs them. `/schedule run` executes `reminder` tasks; other kinds say that
-//! they are not ported.
+//! runs them. `/schedule run` executes `reminder` and `report` tasks; other
+//! kinds say that they are not ported.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -882,8 +882,80 @@ async fn task_action(
     }
 }
 
-/// Run one task now. Only `reminder` runs in Rust. Other kinds say so and
-/// leave the saved task unchanged.
+/// Count the saved security rows, like `ScanEngine.dashboard()`.
+async fn security_dashboard(store: &loop_storage::Store) -> String {
+    use std::collections::BTreeMap;
+    let scans = store
+        .query_text("select created_at, coalesce(stats,'{}') from scans order by created_at desc")
+        .await
+        .unwrap_or_default();
+    let total_scans = scans.len();
+    let latest = scans
+        .first()
+        .and_then(|r| r.first().cloned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "None".to_string());
+    let mut files_scanned: i64 = 0;
+    let mut by_severity: BTreeMap<String, i64> =
+        ["Critical", "High", "Medium", "Low", "Informational"]
+            .iter()
+            .map(|s| ((*s).to_string(), 0))
+            .collect();
+    for row in &scans {
+        if let Ok(stats) = serde_json::from_str::<serde_json::Value>(
+            row.get(1).map(String::as_str).unwrap_or("{}"),
+        ) {
+            files_scanned += stats.get("scanned").and_then(|v| v.as_i64()).unwrap_or(0);
+            if let Some(map) = stats.get("by_severity").and_then(|v| v.as_object()) {
+                for (sev, count) in map {
+                    *by_severity.entry(sev.clone()).or_insert(0) += count.as_i64().unwrap_or(0);
+                }
+            }
+        }
+    }
+    let statuses = store
+        .query_text("select detection_status, count(*) from findings group by detection_status")
+        .await
+        .unwrap_or_default();
+    let count_status = |name: &str| -> i64 {
+        statuses
+            .iter()
+            .find(|r| r.first().map(String::as_str) == Some(name))
+            .and_then(|r| r.get(1))
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    let suspicious = count_status("suspicious");
+    let confirmed = count_status("confirmed");
+    let vulnerabilities = count_status("vulnerability");
+    let quarantined = store
+        .query_text("select count(*) from quarantine where restored = 0")
+        .await
+        .unwrap_or_default()
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let remediated = store
+        .query_text("select count(*) from remediations where status in ('applied','verified')")
+        .await
+        .unwrap_or_default()
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let sev_text: Vec<String> = by_severity
+        .iter()
+        .map(|(k, v)| format!("'{k}': {v}"))
+        .collect();
+    format!(
+        "Security dashboard: total_files_scanned={files_scanned}, total_scans={total_scans}, suspicious_files={suspicious}, confirmed_detections={confirmed}, vulnerabilities={vulnerabilities}, files_quarantined={quarantined}, files_remediated={remediated}, latest_scan={latest}, severity_distribution={{{}}}",
+        sev_text.join(", ")
+    )
+}
+
+/// Run one task now. `reminder` and `report` run in Rust. Other kinds say so
+/// and leave the saved task unchanged.
 #[allow(clippy::too_many_arguments)]
 async fn run_task(
     store: &loop_storage::Store,
@@ -908,12 +980,15 @@ async fn run_task(
         .first()
         .and_then(|r| r.first().cloned())
         .unwrap_or_default();
-    if kind != "reminder" {
-        return format!(
-            "run failed: scheduled task kind `{kind}` needs the Python scheduler engine; not ported to Rust yet. Nothing was run."
-        );
-    }
-    let output = format!("Reminder: {prompt}");
+    let output = match kind.as_str() {
+        "reminder" => format!("Reminder: {prompt}"),
+        "report" => security_dashboard(store).await,
+        other => {
+            return format!(
+                "run failed: scheduled task kind `{other}` needs the Python scheduler engine; not ported to Rust yet. Nothing was run."
+            )
+        }
+    };
     let now = Utc::now();
     let now_text = db_time(now);
     let run_id = new_hex_id();
