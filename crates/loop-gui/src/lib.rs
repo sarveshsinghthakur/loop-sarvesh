@@ -4,6 +4,7 @@ use eframe::egui;
 use loop_providers::{Client, ProviderConfig};
 use loop_storage::{ProviderRow, Store};
 use loop_tui::commands;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 
@@ -12,10 +13,45 @@ pub enum Tab {
     #[default]
     Chat,
     History,
-    Models,
-    Settings,
+    Agents,
+    Manager,
+    Files,
     Security,
+    Connectors,
+    Models,
+    Email,
+    Computer,
+    Operator,
+    Scheduler,
+    Voice,
+    Coding,
+    Images,
+    Icons,
+    Workflows,
+    Automation,
+    Tasks,
+    Theme,
+    Settings,
+    Setup,
+    Skills,
 }
+
+/// Rows for each data screen: (table key, rows of cells).
+pub type TableRows = Vec<(String, Vec<Vec<String>>)>;
+
+/// The built-in theme names from `backend/themes/service.py`.
+const THEME_PRESETS: &[(&str, &str)] = &[
+    ("dark", "Dark"),
+    ("light", "Light"),
+    ("midnight", "Midnight"),
+    ("dracula", "Dracula"),
+    ("nord", "Nord"),
+    ("monokai", "Monokai"),
+    ("cyberpunk", "Cyberpunk"),
+    ("matrix", "Matrix"),
+    ("minimal", "Minimal"),
+    ("amoled", "AMOLED"),
+];
 
 #[derive(Clone, Debug)]
 pub enum Update {
@@ -72,6 +108,14 @@ pub struct App {
     pub palette_index: usize,
     /// Small window mode: chat only, no tabs and no sessions sidebar.
     pub compact: bool,
+    /// Text rows for the data screens, keyed by table name.
+    pub tables: BTreeMap<String, Vec<Vec<String>>>,
+    pub refresh_rx: Option<Receiver<TableRows>>,
+    pub theme: String,
+    pub theme_rx: Option<Receiver<(String, Result<(), String>)>>,
+    pub files_dir: String,
+    pub files_entries: Vec<(String, bool)>,
+    pub files_note: String,
 }
 
 impl eframe::App for App {
@@ -82,6 +126,8 @@ impl eframe::App for App {
         self.drain_scan();
         self.drain_rename();
         self.drain_delete();
+        self.drain_refresh();
+        self.drain_theme();
         self.handle_palette_keys(ui);
 
         egui::Panel::top("header").show(ui, |ui| {
@@ -93,18 +139,40 @@ impl eframe::App for App {
                 }
                 ui.heading("LOOP");
                 ui.label(format!("model: {}", self.model));
-                ui.separator();
-                for (label, tab) in [
-                    ("Chat", Tab::Chat),
-                    ("History", Tab::History),
-                    ("Models", Tab::Models),
-                    ("Settings", Tab::Settings),
-                    ("Security", Tab::Security),
-                ] {
-                    if ui.selectable_label(self.tab == tab, label).clicked() {
-                        self.tab = tab;
+            });
+            ui.separator();
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (label, tab) in [
+                        ("Chat", Tab::Chat),
+                        ("History", Tab::History),
+                        ("Agents", Tab::Agents),
+                        ("Manager", Tab::Manager),
+                        ("Files", Tab::Files),
+                        ("Security", Tab::Security),
+                        ("Connectors", Tab::Connectors),
+                        ("Models", Tab::Models),
+                        ("Email", Tab::Email),
+                        ("Computer", Tab::Computer),
+                        ("Operator", Tab::Operator),
+                        ("Scheduler", Tab::Scheduler),
+                        ("Voice", Tab::Voice),
+                        ("Coding", Tab::Coding),
+                        ("Images", Tab::Images),
+                        ("Icons", Tab::Icons),
+                        ("Workflows", Tab::Workflows),
+                        ("Automation", Tab::Automation),
+                        ("Tasks", Tab::Tasks),
+                        ("Theme", Tab::Theme),
+                        ("Settings", Tab::Settings),
+                        ("Setup", Tab::Setup),
+                        ("Skills", Tab::Skills),
+                    ] {
+                        if ui.selectable_label(self.tab == tab, label).clicked() {
+                            self.tab = tab;
+                        }
                     }
-                }
+                });
             });
         });
 
@@ -115,9 +183,75 @@ impl eframe::App for App {
         match self.tab {
             Tab::Chat => self.draw_chat(ui),
             Tab::History => self.draw_history(ui),
-            Tab::Models => self.draw_models(ui),
-            Tab::Settings => self.draw_settings(ui),
+            Tab::Agents => self.draw_table_tab(
+                ui,
+                "agents",
+                "Agents",
+                &["name", "on", "model", "description"],
+                "Saved agent profiles. Chat with them from the terminal.",
+            ),
+            Tab::Manager => self.draw_table_tab(
+                ui,
+                "manager",
+                "Agent manager",
+                &["id", "name", "on", "model", "provider", "kind"],
+                "Create, edit and enable agents from the terminal for now.",
+            ),
+            Tab::Files => self.draw_files(ui),
             Tab::Security => self.draw_security(ui),
+            Tab::Connectors => self.draw_connectors(ui),
+            Tab::Models => self.draw_models(ui),
+            Tab::Email => self.draw_table_tab(
+                ui,
+                "email",
+                "Email",
+                &["to", "subject", "status", "error", "created"],
+                "Email accounts and sending are not ported to Rust yet. Saved drafts are shown here.",
+            ),
+            Tab::Computer => self.draw_computer(ui),
+            Tab::Operator => self.draw_operator(ui),
+            Tab::Scheduler => self.draw_scheduler(ui),
+            Tab::Voice => self.draw_table_tab(
+                ui,
+                "voice",
+                "Voice",
+                &["setting", "value"],
+                "Voice synthesis and speech input are not ported to Rust yet. Saved voice settings are shown here; no keys are shown.",
+            ),
+            Tab::Coding => self.draw_table_tab(
+                ui,
+                "coding",
+                "Coding",
+                &["id", "kind", "name", "status", "progress", "created"],
+                "The coding agent (analyze, plan, apply, run) is not ported to Rust yet. Saved coding tasks are shown here.",
+            ),
+            Tab::Images => self.draw_table_tab(
+                ui,
+                "images",
+                "Images",
+                &["id", "prompt", "provider", "model", "ratio", "status", "created"],
+                "Image generation is not ported to Rust yet. Saved image records are shown here.",
+            ),
+            Tab::Icons => self.draw_table_tab(
+                ui,
+                "icons",
+                "Icons",
+                &["entity", "icon"],
+                "The built-in icon registry is not ported to Rust yet. Saved icon overrides are shown here.",
+            ),
+            Tab::Workflows => self.draw_workflows(ui),
+            Tab::Automation => self.draw_automation(ui),
+            Tab::Tasks => self.draw_tasks(ui),
+            Tab::Theme => self.draw_theme(ui),
+            Tab::Settings => self.draw_settings(ui),
+            Tab::Setup => self.draw_setup(ui),
+            Tab::Skills => self.draw_table_tab(
+                ui,
+                "skills",
+                "Skills",
+                &["id", "name", "category", "on", "kind", "version", "description"],
+                "Saved skills. Editing and import are not ported to Rust yet.",
+            ),
         }
     }
 }
@@ -802,53 +936,543 @@ impl App {
                 ui.label("file");
                 ui.text_edit_singleline(&mut self.scan_path);
             });
-            if ui.button("Scan").clicked()
-                && !self.scan_path.trim().is_empty()
-                && self.scan_rx.is_none()
-            {
-                let path = self.scan_path.trim().to_string();
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.scan_rx = Some(rx);
-                self.scan_result = "Scanning...".to_string();
-                std::thread::spawn(move || {
-                    let res = (|| -> String {
-                        let report =
-                            match loop_security::scan_file_auto(std::path::Path::new(&path)) {
-                                Ok(r) => r,
-                                Err(e) => return format!("error: {e}"),
-                            };
-                        let mut out = String::new();
-                        out.push_str(&format!("name     {}\n", report.name));
-                        out.push_str(&format!("sha256   {}\n", report.sha256));
-                        out.push_str(&format!(
-                            "kind     {} ({})\n",
-                            report.kind_name, report.mime
-                        ));
-                        out.push_str(&format!("verdict  {}\n", report.verdict.as_str()));
-                        out.push_str(&format!("         {}\n", report.verdict.sentence()));
-                        if !report.findings.is_empty() {
-                            out.push_str("\nfindings\n");
-                            for f in &report.findings {
-                                out.push_str(&format!(
-                                    "  [{:<8}] {}\n",
-                                    f.severity.as_str(),
-                                    f.title
-                                ));
-                            }
-                        }
-                        out.push_str(&format!("\nengines  {}\n", report.engines.join(", ")));
-                        if report.engines.is_empty() {
-                            out.push_str("No virus engine ran. This file is NOT virus-scanned.\n");
-                        }
-                        out
-                    })();
-                    let _ = tx.send(res);
-                });
+            if ui.button("Scan").clicked() && !self.scan_path.trim().is_empty() {
+                self.start_scan(self.scan_path.trim().to_string());
             }
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.label(&self.scan_result);
             });
+        });
+    }
+
+    fn start_scan(&mut self, path: String) {
+        if self.scan_rx.is_some() {
+            self.status = "A scan is already running.".to_string();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.scan_rx = Some(rx);
+        self.scan_result = format!("Scanning {path}...");
+        std::thread::spawn(move || {
+            let res = (|| -> String {
+                let report = match loop_security::scan_file_auto(std::path::Path::new(&path)) {
+                    Ok(r) => r,
+                    Err(e) => return format!("error: {e}"),
+                };
+                let mut out = String::new();
+                out.push_str(&format!("name     {}\n", report.name));
+                out.push_str(&format!("sha256   {}\n", report.sha256));
+                out.push_str(&format!(
+                    "kind     {} ({})\n",
+                    report.kind_name, report.mime
+                ));
+                out.push_str(&format!("verdict  {}\n", report.verdict.as_str()));
+                out.push_str(&format!("         {}\n", report.verdict.sentence()));
+                if !report.findings.is_empty() {
+                    out.push_str("\nfindings\n");
+                    for f in &report.findings {
+                        out.push_str(&format!("  [{:<8}] {}\n", f.severity.as_str(), f.title));
+                    }
+                }
+                out.push_str(&format!("\nengines  {}\n", report.engines.join(", ")));
+                if report.engines.is_empty() {
+                    out.push_str("No virus engine ran. This file is NOT virus-scanned.\n");
+                }
+                out
+            })();
+            let _ = tx.send(res);
+        });
+    }
+
+    fn start_refresh(&mut self) {
+        if self.refresh_rx.is_some() {
+            return;
+        }
+        let Some(db) = self.db_path.clone() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.refresh_rx = Some(rx);
+        std::thread::spawn(move || {
+            let rows = (|| -> TableRows {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(_) => return Vec::new(),
+                };
+                rt.block_on(async {
+                    match Store::open(&db).await {
+                        Ok(store) => collect_tables(&store).await,
+                        Err(_) => Vec::new(),
+                    }
+                })
+            })();
+            let _ = tx.send(rows);
+        });
+    }
+
+    fn drain_refresh(&mut self) {
+        if let Some(rx) = &self.refresh_rx {
+            if let Ok(rows) = rx.try_recv() {
+                for (key, value) in rows {
+                    self.tables.insert(key, value);
+                }
+                self.refresh_rx = None;
+                self.status = "Refreshed.".to_string();
+            }
+        }
+    }
+
+    fn drain_theme(&mut self) {
+        if let Some(rx) = &self.theme_rx {
+            if let Ok((id, res)) = rx.try_recv() {
+                match res {
+                    Ok(()) => {
+                        self.status = format!("Theme set to {id}.");
+                        self.theme = id;
+                    }
+                    Err(e) => self.status = format!("theme failed: {e}"),
+                }
+                self.theme_rx = None;
+            }
+        }
+    }
+
+    fn draw_table(&self, ui: &mut egui::Ui, key: &str, columns: &[&str], note: &str) {
+        if !note.is_empty() {
+            ui.label(note);
+        }
+        match self.tables.get(key) {
+            Some(rows) if !rows.is_empty() => {
+                egui::ScrollArea::vertical()
+                    .id_salt(key)
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new(key).striped(true).show(ui, |ui| {
+                            for c in columns {
+                                ui.strong(*c);
+                            }
+                            ui.end_row();
+                            for row in rows {
+                                for i in 0..columns.len() {
+                                    let text = row.get(i).map(String::as_str).unwrap_or("");
+                                    ui.label(text);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+            }
+            _ => {
+                ui.label("No records.");
+            }
+        }
+    }
+
+    fn draw_table_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &'static str,
+        heading: &str,
+        columns: &[&str],
+        note: &str,
+    ) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading(heading);
+                if ui.button("Refresh").clicked() {
+                    self.start_refresh();
+                }
+            });
+            self.draw_table(ui, key, columns, note);
+        });
+    }
+
+    fn draw_connectors(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Connectors");
+                if ui.button("Refresh").clicked() {
+                    self.start_refresh();
+                }
+            });
+            ui.label("Connecting new accounts is not ported to Rust yet. Saved accounts and MCP servers are shown here.");
+            self.draw_table(
+                ui,
+                "connectors",
+                &["name", "connector", "status", "on", "last error"],
+                "",
+            );
+            ui.separator();
+            ui.strong("MCP servers");
+            self.draw_table(
+                ui,
+                "mcp",
+                &["name", "transport", "on", "target", "status"],
+                "",
+            );
+            ui.separator();
+            ui.strong("Account audit");
+            self.draw_table(
+                ui,
+                "connector_audit",
+                &["connector", "action", "ok", "detail", "time"],
+                "",
+            );
+        });
+    }
+
+    fn draw_computer(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Computer");
+                if ui.button("Refresh").clicked() {
+                    self.start_refresh();
+                }
+            });
+            ui.label("Local computer control (screenshots, input, browser) is not ported to Rust yet. Saved profiles and permissions are shown here.");
+            ui.strong("Permissions");
+            self.draw_table(ui, "computer_permissions", &["setting", "value"], "");
+            ui.separator();
+            ui.strong("Profiles");
+            self.draw_table(ui, "profiles", &["name", "kind", "browser", "updated"], "");
+        });
+    }
+
+    fn draw_operator(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Operator");
+                if ui.button("Refresh").clicked() {
+                    self.start_refresh();
+                }
+            });
+            ui.label("Running operator tasks and macros is not ported to Rust yet. Saved records are shown here.");
+            ui.strong("Tasks");
+            self.draw_table(
+                ui,
+                "op_tasks",
+                &["id", "name", "status", "step", "retries", "error"],
+                "",
+            );
+            ui.separator();
+            ui.strong("Notifications");
+            self.draw_table(
+                ui,
+                "op_notifications",
+                &["kind", "title", "level", "state", "time"],
+                "",
+            );
+            ui.separator();
+            ui.strong("Macros");
+            self.draw_table(ui, "op_macros", &["name", "description", "updated"], "");
+            ui.separator();
+            ui.strong("Recordings");
+            self.draw_table(
+                ui,
+                "op_recordings",
+                &["name", "status", "workflow", "updated"],
+                "",
+            );
+            ui.separator();
+            ui.strong("Transfers");
+            self.draw_table(
+                ui,
+                "op_transfers",
+                &["direction", "from", "to", "status", "time"],
+                "",
+            );
+        });
+    }
+
+    fn draw_scheduler(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Scheduler");
+                if ui.button("Refresh").clicked() {
+                    self.start_refresh();
+                }
+            });
+            ui.label("The scheduler is not ported to Rust yet. Saved schedules, jobs and runs are shown here.");
+            ui.strong("Scheduled tasks");
+            self.draw_table(
+                ui,
+                "schedule_tasks",
+                &["id", "name", "kind", "when", "on", "paused", "next", "last", "status"],
+                "",
+            );
+            ui.separator();
+            ui.strong("Jobs");
+            self.draw_table(
+                ui,
+                "scheduled_jobs",
+                &["id", "name", "kind", "when", "on", "next", "last result"],
+                "",
+            );
+            ui.separator();
+            ui.strong("Runs");
+            self.draw_table(ui, "schedule_runs", &["task", "status", "attempt", "started"], "");
+        });
+    }
+
+    fn draw_workflows(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Workflows");
+                if ui.button("Refresh").clicked() {
+                    self.start_refresh();
+                }
+            });
+            ui.label("The workflow engine is not ported to Rust yet. Saved workflows and runs are shown here.");
+            self.draw_table(
+                ui,
+                "workflows",
+                &["id", "name", "description", "on", "trigger", "updated"],
+                "",
+            );
+            ui.separator();
+            ui.strong("Runs");
+            self.draw_table(
+                ui,
+                "workflow_runs",
+                &["workflow", "status", "trigger", "started"],
+                "",
+            );
+        });
+    }
+
+    fn draw_automation(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Automation");
+                if ui.button("Refresh").clicked() {
+                    self.start_refresh();
+                }
+            });
+            ui.label("Running automation jobs is not ported to Rust yet. Saved jobs and workflow runs are shown here.");
+            ui.strong("Jobs");
+            self.draw_table(
+                ui,
+                "scheduled_jobs",
+                &["id", "name", "kind", "when", "on", "next", "last result"],
+                "",
+            );
+            ui.separator();
+            ui.strong("Workflow runs");
+            self.draw_table(
+                ui,
+                "workflow_runs",
+                &["workflow", "status", "trigger", "started"],
+                "",
+            );
+        });
+    }
+
+    fn draw_tasks(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Tasks");
+                if ui.button("Refresh").clicked() {
+                    self.start_refresh();
+                }
+            });
+            ui.strong("Recent tasks");
+            self.draw_table(
+                ui,
+                "tasks",
+                &["id", "kind", "name", "status", "progress", "created"],
+                "",
+            );
+            ui.separator();
+            ui.strong("Operator tasks");
+            self.draw_table(
+                ui,
+                "op_tasks",
+                &["id", "name", "status", "step", "retries", "error"],
+                "",
+            );
+        });
+    }
+
+    fn draw_theme(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.heading("Theme");
+            ui.label(format!("active theme: {}", self.theme));
+            ui.label("Click a theme to save it as the active theme.");
+            let mut chosen: Option<&'static str> = None;
+            ui.horizontal_wrapped(|ui| {
+                for (id, label) in THEME_PRESETS {
+                    let selected = self.theme == *id;
+                    if ui.selectable_label(selected, *label).clicked() {
+                        chosen = Some(id);
+                    }
+                }
+            });
+            if let Some(id) = chosen {
+                if self.theme_rx.is_none() {
+                    self.set_theme(id);
+                }
+            }
+            ui.separator();
+            ui.strong("Custom themes");
+            self.draw_table(ui, "custom_themes", &["id", "name"], "");
+            ui.label(&self.status);
+        });
+    }
+
+    fn set_theme(&mut self, id: &str) {
+        let Some(db) = self.db_path.clone() else {
+            return;
+        };
+        let value = serde_json::Value::String(id.to_string()).to_string();
+        let id_owned = id.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.theme_rx = Some(rx);
+        self.status = "Saving theme...".to_string();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(), String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(async {
+                    let store = Store::open_rw(&db).await.map_err(|e| e.to_string())?;
+                    store
+                        .set_setting("active_theme", &value)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            })();
+            let _ = tx.send((id_owned, res));
+        });
+    }
+
+    fn draw_setup(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Setup");
+                if ui.button("Refresh").clicked() {
+                    self.start_refresh();
+                }
+            });
+            ui.label(format!("loop-gui {}", env!("CARGO_PKG_VERSION")));
+            ui.label(format!(
+                "database  {}",
+                self.db_path.clone().unwrap_or_default().display()
+            ));
+            ui.label(format!("model     {}", self.model));
+            ui.label(format!("providers {}", self.providers.len()));
+            ui.label(format!(
+                "engines   {}",
+                if self.engines.is_empty() {
+                    "none".to_string()
+                } else {
+                    self.engines.join(", ")
+                }
+            ));
+            for line in &self.missing_engines {
+                ui.label(format!("not run: {line}"));
+            }
+            ui.separator();
+            self.draw_table(ui, "counts", &["table", "rows"], "");
+        });
+    }
+
+    fn load_files(&mut self) {
+        self.files_entries.clear();
+        self.files_note.clear();
+        let dir = PathBuf::from(self.files_dir.trim());
+        match std::fs::read_dir(&dir) {
+            Ok(read) => {
+                let mut entries: Vec<(String, bool)> = read
+                    .filter_map(|e| e.ok())
+                    .map(|e| {
+                        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                        (e.file_name().to_string_lossy().to_string(), is_dir)
+                    })
+                    .collect();
+                entries.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                });
+                self.files_entries = entries;
+            }
+            Err(e) => self.files_note = format!("Cannot read folder: {e}"),
+        }
+    }
+
+    fn draw_files(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.heading("Files");
+            if self.files_dir.is_empty() {
+                self.files_dir = std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.load_files();
+            }
+            ui.horizontal(|ui| {
+                ui.label("folder");
+                ui.text_edit_singleline(&mut self.files_dir);
+                if ui.button("Open").clicked() {
+                    self.load_files();
+                }
+                if ui.button("Up").clicked() {
+                    if let Some(parent) = Path::new(&self.files_dir)
+                        .parent()
+                        .map(|p| p.display().to_string())
+                    {
+                        self.files_dir = parent;
+                        self.load_files();
+                    }
+                }
+            });
+            if !self.files_note.is_empty() {
+                ui.label(&self.files_note);
+            }
+            ui.label("Click a folder to open it. Click Scan to scan a file on disk.");
+            let mut open_dir: Option<String> = None;
+            let mut scan_file: Option<String> = None;
+            let files_dir = self.files_dir.clone();
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for (name, is_dir) in &self.files_entries {
+                        ui.horizontal(|ui| {
+                            if *is_dir {
+                                if ui.button(format!("[dir] {name}")).clicked() {
+                                    open_dir = Some(
+                                        Path::new(&files_dir).join(name).display().to_string(),
+                                    );
+                                }
+                            } else {
+                                ui.label(name);
+                                if ui.button("Scan").clicked() {
+                                    scan_file = Some(
+                                        Path::new(&files_dir).join(name).display().to_string(),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                });
+            if let Some(dir) = open_dir {
+                self.files_dir = dir;
+                self.load_files();
+            }
+            if let Some(path) = scan_file {
+                self.start_scan(path);
+            }
+            if !self.scan_result.is_empty() {
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        ui.label(&self.scan_result);
+                    });
+            }
         });
     }
 
@@ -893,8 +1517,173 @@ pub async fn load(db_path: PathBuf) -> App {
             .map(|e| e.name().to_string())
             .collect();
         app.missing_engines = loop_security::engine::missing_engines();
+        if let Ok(Some(raw)) = store.get_setting("active_theme").await {
+            app.theme = serde_json::from_str::<String>(&raw)
+                .unwrap_or_else(|_| raw.trim_matches('"').to_string());
+        }
+        if app.theme.is_empty() {
+            app.theme = "dark".to_string();
+        }
+        app.tables = collect_tables(&store).await.into_iter().collect();
     }
     app
+}
+
+/// Read the saved rows of every data screen. A missing table gives an empty
+/// list; it never stops the other screens.
+pub async fn collect_tables(store: &Store) -> TableRows {
+    let mut out: TableRows = Vec::new();
+    let queries: &[(&str, &str)] = &[
+        ("agents", "select name, case when enabled then 'on' else 'off' end, coalesce(model,''), description from agent_profiles order by name"),
+        ("manager", "select substr(id,1,8), name, case when enabled then 'on' else 'off' end, coalesce(model,''), coalesce(provider_id,''), case when builtin then 'builtin' else 'custom' end from agent_profiles order by name"),
+        ("connectors", "select name, connector_id, status, case when enabled then 'on' else 'off' end, coalesce(last_error,'') from connector_accounts order by name"),
+        ("connector_audit", "select connector_id, action, case when ok then 'ok' else 'failed' end, coalesce(detail,''), created_at from connector_audit order by created_at desc limit 50"),
+        ("email", "select \"to\", subject, status, coalesce(error,''), created_at from email_drafts order by created_at desc limit 100"),
+        ("profiles", "select name, kind, browser, updated_at from operator_profiles order by updated_at desc"),
+        ("op_tasks", "select substr(id,1,8), name, status, current_step, retries, coalesce(error,'') from operator_tasks order by created_at desc limit 50"),
+        ("op_notifications", "select kind, title, level, case when read then 'read' else 'unread' end, created_at from operator_notifications order by created_at desc limit 50"),
+        ("op_macros", "select name, description, updated_at from operator_macros order by name"),
+        ("op_recordings", "select name, status, coalesce(workflow_id,''), updated_at from operator_recordings order by updated_at desc limit 50"),
+        ("op_transfers", "select direction, source, destination, status, created_at from operator_transfers order by created_at desc limit 50"),
+        ("schedule_tasks", "select substr(id,1,8), name, kind, schedule, case when enabled then 'on' else 'off' end, case when paused then 'paused' else '' end, coalesce(next_run,''), coalesce(last_run,''), coalesce(last_status,'') from schedule_tasks order by name"),
+        ("scheduled_jobs", "select substr(id,1,8), name, kind, schedule, case when enabled then 'on' else 'off' end, coalesce(next_run,''), coalesce(last_result,'') from scheduled_jobs order by name"),
+        ("schedule_runs", "select substr(task_id,1,8), status, attempt, started_at from schedule_runs order by started_at desc limit 50"),
+        ("coding", "select substr(id,1,8), kind, name, status, progress, created_at from tasks where kind like '%cod%' order by created_at desc limit 100"),
+        ("images", "select substr(id,1,8), prompt, provider, model, aspect_ratio, status, created_at from image_generations order by created_at desc limit 50"),
+        ("workflows", "select substr(id,1,8), name, description, case when enabled then 'on' else 'off' end, coalesce(trigger,''), updated_at from workflows order by updated_at desc"),
+        ("workflow_runs", "select substr(workflow_id,1,8), status, coalesce(trigger,''), started_at from workflow_runs order by started_at desc limit 50"),
+        ("tasks", "select substr(id,1,8), kind, name, status, progress, created_at from tasks order by created_at desc limit 100"),
+        ("skills", "select substr(id,1,8), name, category, case when enabled then 'on' else 'off' end, case when builtin then 'builtin' else 'custom' end, version, description from skills order by name"),
+    ];
+    for (key, sql) in queries {
+        out.push((
+            (*key).to_string(),
+            store.query_text(sql).await.unwrap_or_default(),
+        ));
+    }
+
+    // MCP servers live in the `mcp_servers` setting as a JSON list.
+    let mut mcp = Vec::new();
+    if let Ok(Some(raw)) = store.get_setting("mcp_servers").await {
+        if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            for s in list {
+                let text = |k: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let on = if s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    "on"
+                } else {
+                    "off"
+                };
+                let url = text("url");
+                let target = if url.is_empty() { text("command") } else { url };
+                let status = s
+                    .get("last_status")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("unknown")
+                    .to_string();
+                mcp.push(vec![
+                    text("name"),
+                    text("transport"),
+                    on.to_string(),
+                    target,
+                    status,
+                ]);
+            }
+        }
+    }
+    out.push(("mcp".to_string(), mcp));
+
+    // Icon overrides: entity -> icon key.
+    let mut icons = Vec::new();
+    if let Ok(Some(raw)) = store.get_setting("icon_overrides").await {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+            for (entity, icon) in map {
+                icons.push(vec![entity, icon]);
+            }
+        }
+    }
+    out.push(("icons".to_string(), icons));
+
+    // Voice settings: show safe fields only, never a key or token.
+    let mut voice = Vec::new();
+    if let Ok(Some(raw)) = store.get_setting("voice_config").await {
+        if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&raw) {
+            for key in [
+                "provider",
+                "enabled",
+                "voice_name",
+                "voice_id",
+                "model_id",
+                "stt_model",
+            ] {
+                if let Some(v) = cfg.get(key) {
+                    let text = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    voice.push(vec![key.to_string(), text]);
+                }
+            }
+            let has_key = cfg
+                .as_object()
+                .map(|o| {
+                    o.iter().any(|(k, v)| {
+                        k.to_ascii_lowercase().contains("key")
+                            && v.as_str().map(|s| !s.is_empty()).unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            voice.push(vec![
+                "api key".to_string(),
+                if has_key { "set" } else { "not set" }.to_string(),
+            ]);
+        }
+    }
+    out.push(("voice".to_string(), voice));
+
+    // Computer permissions: flags and counts only.
+    let mut perms = Vec::new();
+    if let Ok(Some(raw)) = store.get_setting("computer_permissions").await {
+        if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&raw) {
+            for key in ["enabled", "allow_screenshots"] {
+                if let Some(v) = cfg.get(key) {
+                    perms.push(vec![key.to_string(), v.to_string()]);
+                }
+            }
+            for key in ["apps", "folders", "urls"] {
+                if let Some(v) = cfg.get(key).and_then(|v| v.as_array()) {
+                    perms.push(vec![key.to_string(), format!("{} saved", v.len())]);
+                }
+            }
+        }
+    }
+    out.push(("computer_permissions".to_string(), perms));
+
+    // Custom themes from the `custom_themes` setting.
+    let mut custom = Vec::new();
+    if let Ok(Some(raw)) = store.get_setting("custom_themes").await {
+        if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            for t in list {
+                let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                custom.push(vec![id.to_string(), name.to_string()]);
+            }
+        }
+    }
+    out.push(("custom_themes".to_string(), custom));
+
+    // Row counts for the setup screen.
+    let counts = store.counts().await.unwrap_or((0, 0, 0));
+    out.push((
+        "counts".to_string(),
+        vec![
+            vec!["conversations".to_string(), counts.0.to_string()],
+            vec!["messages".to_string(), counts.1.to_string()],
+            vec!["providers".to_string(), counts.2.to_string()],
+        ],
+    ));
+
+    out
 }
 
 /// Build a provider client from the database, like the CLI does.

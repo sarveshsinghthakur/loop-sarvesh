@@ -331,6 +331,19 @@ impl Store {
         Ok(id)
     }
 
+    /// Read any query as text rows. Only for SELECT statements on tables the
+    /// Python app made. Every cell becomes a string; a NULL becomes empty.
+    pub async fn query_text(&self, sql: &str) -> Result<Vec<Vec<String>>> {
+        let rows = sqlx::query(sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| LoopError::Storage(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .map(|row| (0..row.len()).map(|i| cell_text(row, i)).collect())
+            .collect())
+    }
+
     pub async fn counts(&self) -> Result<(i64, i64, i64)> {
         let conversations: i64 = sqlx::query_scalar("select count(*) from conversations")
             .fetch_one(&self.pool)
@@ -368,6 +381,19 @@ impl Store {
         }
         Ok(Self { pool })
     }
+}
+
+fn cell_text(row: &sqlx::sqlite::SqliteRow, i: usize) -> String {
+    if let Ok(v) = row.try_get::<Option<String>, _>(i) {
+        return v.unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<i64>, _>(i) {
+        return v.map(|x| x.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<f64>, _>(i) {
+        return v.map(|x| x.to_string()).unwrap_or_default();
+    }
+    String::new()
 }
 
 fn new_id() -> String {
@@ -411,6 +437,26 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].role, Role::Assistant);
         assert_eq!(messages[1].model.as_deref(), Some("test-model"));
+    }
+
+    #[tokio::test]
+    async fn reads_any_table_as_text_rows() {
+        let store = Store::open_for_tests().await.unwrap();
+        sqlx::query("insert into settings (key, value) values ('k', 'v')")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let rows = store
+            .query_text("select key, value, null as empty from settings")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], vec!["k", "v", ""]);
+        // A bad query is an error, not an empty table.
+        assert!(store
+            .query_text("select * from missing_table")
+            .await
+            .is_err());
     }
 
     #[tokio::test]
