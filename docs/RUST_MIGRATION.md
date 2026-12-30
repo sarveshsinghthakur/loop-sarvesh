@@ -222,7 +222,9 @@ metadata address is refused, and every redirect is checked again. The size
 limit stops a runaway download, and a refused or cancelled download leaves no
 file behind. Nothing scans the file yet, so the command says so.
 
-Ready also: `/provider`, `/agent`, `/connectors`, `/tasks`, `/reports`,
+Ready also: `/provider` (list, set active, and `test [name|id]` against the
+provider's `/models` endpoint with its vault key; it saves `last_status`,
+`last_error` and `last_checked`), `/agent`, `/connectors`, `/tasks`, `/reports`,
 `/notifications`, `/workflows`, `/workflow`, `/plugins`, `/mcp` (list, add,
 remove, enable, disable), `/code analyze`, `/theme` (list, set, show), `/voice`
 (status, on, off), `/image` (config, history), `/record` (start, pause, resume,
@@ -377,7 +379,7 @@ quarantine folder is refused.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
 3. Port the subcommands that still say "not ported", as their backends
-   arrive (provider test, tasks pause/resume/run, workflows run, code
+   arrive (tasks pause/resume/run, workflows run, code
    plan/preview/apply/run, record replay, voice say/voices/test, image
    generation, mcp run/test).
 4. Add Loop-Dive as a small always-on-top window.

@@ -359,3 +359,85 @@ fn gemini_body_carries_tools_and_tool_results() {
         "list_dir"
     );
 }
+
+#[tokio::test]
+async fn list_models_reads_openai_data() {
+    let body = r#"{"data":[{"id":"b-model"},{"id":"a-model"}]}"#;
+    let (base, server) = serve(vec![Reply::json(body)]).await;
+    let client = Client::new(ProviderConfig::new("openai", &base), "sk-test-123456").unwrap();
+    let models = client.list_models().await.unwrap();
+    assert_eq!(models, vec!["a-model".to_string(), "b-model".to_string()]);
+    let seen = text_of(&server.await.unwrap());
+    assert!(seen.contains("GET /models"), "{seen}");
+    assert!(
+        seen.to_lowercase()
+            .contains("authorization: bearer sk-test-123456"),
+        "{seen}"
+    );
+}
+
+#[tokio::test]
+async fn list_models_reads_anthropic_data_and_key() {
+    let body = r#"{"data":[{"id":"claude-test"}]}"#;
+    let (base, server) = serve(vec![Reply::json(body)]).await;
+    let client = Client::new(
+        ProviderConfig::new("anthropic", &base),
+        "sk-ant-test-123456",
+    )
+    .unwrap();
+    let models = client.list_models().await.unwrap();
+    assert_eq!(models, vec!["claude-test".to_string()]);
+    let seen = text_of(&server.await.unwrap());
+    assert!(seen.contains("GET /models"), "{seen}");
+    assert!(seen.contains("x-api-key: sk-ant-test-123456"), "{seen}");
+}
+
+#[tokio::test]
+async fn list_models_reads_gemini_names_and_header() {
+    let body = r#"{"models":[{"name":"models/gemini-test"},{"name":"models/gemini-other"}]}"#;
+    let (base, server) = serve(vec![Reply::json(body)]).await;
+    let client = Client::new(ProviderConfig::new("gemini", &base), "AIza-test-123456").unwrap();
+    let models = client.list_models().await.unwrap();
+    assert_eq!(
+        models,
+        vec!["gemini-other".to_string(), "gemini-test".to_string()]
+    );
+    let seen = text_of(&server.await.unwrap());
+    assert!(seen.contains("GET /models"), "{seen}");
+    assert!(seen.contains("x-goog-api-key: AIza-test-123456"), "{seen}");
+    assert!(!seen.to_lowercase().contains("authorization:"), "{seen}");
+}
+
+#[tokio::test]
+async fn list_models_falls_back_to_ollama_tags() {
+    let tags = r#"{"models":[{"name":"llama3.2"},{"name":"qwen2.5"}]}"#;
+    let (base, server) = serve(vec![
+        Reply::status(404, r#"{"error":"not found"}"#),
+        Reply::json(tags),
+    ])
+    .await;
+    let client = Client::new(ProviderConfig::new("ollama", &base), "").unwrap();
+    let models = client.list_models().await.unwrap();
+    assert_eq!(models, vec!["llama3.2".to_string(), "qwen2.5".to_string()]);
+    let seen = text_of(&server.await.unwrap());
+    assert!(seen.contains("GET /v1/models"), "{seen}");
+    assert!(seen.contains("GET /api/tags"), "{seen}");
+}
+
+#[tokio::test]
+async fn list_models_error_redacts_the_key() {
+    let (base, server) = serve(vec![Reply::status(
+        401,
+        r#"{"error":{"message":"bad key sk-live-SECRETVALUE123"}}"#,
+    )])
+    .await;
+    let client = Client::new(
+        ProviderConfig::new("openai", &base),
+        "sk-live-SECRETVALUE123",
+    )
+    .unwrap();
+    let error = client.list_models().await.unwrap_err().to_string();
+    server.await.unwrap();
+    assert!(error.contains("HTTP 401"), "{error}");
+    assert!(!error.contains("SECRETVALUE"), "{error}");
+}

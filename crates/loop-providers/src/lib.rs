@@ -251,12 +251,95 @@ impl Client {
             .unwrap_or_else(|| LoopError::Provider(format!("{}: request failed", self.cfg.kind))))
     }
 
-    /// List model ids from the provider, when the format can list them.
+    /// List model ids from the provider. Every wire format has a list endpoint;
+    /// an older Ollama server that answers 404 falls back to `/api/tags`.
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        let url = match self.cfg.api_format {
-            ApiFormat::OpenAi => format!("{}/models", self.cfg.base_url.trim_end_matches('/')),
-            _ => return Ok(Vec::new()),
+        let base = self.cfg.base_url.trim_end_matches('/');
+        if base.is_empty() {
+            return Err(LoopError::Invalid(format!(
+                "{}: base_url is required",
+                self.cfg.kind
+            )));
+        }
+        let url = if self.cfg.kind == "ollama" {
+            let root = base.strip_suffix("/v1").unwrap_or(base);
+            format!("{root}/v1/models")
+        } else {
+            format!("{base}/models")
         };
+        let mut last_error = None;
+        for attempt in 0..=2u32 {
+            let mut builder = self.http.get(&url);
+            for (name, value) in self.headers() {
+                builder = builder.header(name, value);
+            }
+            let response = match builder.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_error = Some(LoopError::Provider(self.network_error(&e)));
+                    if attempt < 2 {
+                        backoff(attempt).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap_or_default();
+            if TRANSIENT_STATUS.contains(&status) && attempt < 2 {
+                backoff(attempt).await;
+                continue;
+            }
+            if status >= 400 {
+                if self.cfg.kind == "ollama" && status == 404 {
+                    let root = base.strip_suffix("/v1").unwrap_or(base);
+                    if let Ok(models) = self.ollama_tags(root).await {
+                        return Ok(models);
+                    }
+                }
+                return Err(self.http_error(status, &text));
+            }
+            let json: Value = serde_json::from_str(&text)
+                .map_err(|e| LoopError::Provider(format!("{}: bad JSON: {e}", self.cfg.kind)))?;
+            return Ok(self.parse_models(&json));
+        }
+        Err(last_error
+            .unwrap_or_else(|| LoopError::Provider(format!("{}: request failed", self.cfg.kind))))
+    }
+
+    fn parse_models(&self, json: &Value) -> Vec<String> {
+        let mut models: Vec<String> = match self.cfg.api_format {
+            ApiFormat::Gemini => json
+                .get("models")
+                .and_then(|m| m.as_array())
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| {
+                            r.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(|n| n.strip_prefix("models/").unwrap_or(n).to_string())
+                        })
+                        .filter(|n| !n.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => json
+                .get("data")
+                .and_then(|d| d.as_array())
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| r.get("id").and_then(|i| i.as_str()).map(str::to_string))
+                        .filter(|i| !i.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        models.sort();
+        models
+    }
+
+    async fn ollama_tags(&self, root: &str) -> Result<Vec<String>> {
+        let url = format!("{root}/api/tags");
         let mut builder = self.http.get(&url);
         for (name, value) in self.headers() {
             builder = builder.header(name, value);
@@ -273,11 +356,12 @@ impl Client {
         let json: Value = serde_json::from_str(&text)
             .map_err(|e| LoopError::Provider(format!("{}: bad JSON: {e}", self.cfg.kind)))?;
         let mut models: Vec<String> = json
-            .get("data")
-            .and_then(|d| d.as_array())
+            .get("models")
+            .and_then(|m| m.as_array())
             .map(|rows| {
                 rows.iter()
-                    .filter_map(|r| r.get("id").and_then(|i| i.as_str()).map(str::to_string))
+                    .filter_map(|r| r.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                    .filter(|n| !n.is_empty())
                     .collect()
             })
             .unwrap_or_default();
@@ -524,6 +608,9 @@ impl Client {
                 }
                 "custom-header" if !self.cfg.auth_header.is_empty() => {
                     headers.insert(self.cfg.auth_header.clone(), self.api_key.clone());
+                }
+                _ if self.cfg.api_format == ApiFormat::Gemini => {
+                    headers.insert("x-goog-api-key".into(), self.api_key.clone());
                 }
                 _ => {
                     headers.insert("Authorization".into(), format!("Bearer {}", self.api_key));

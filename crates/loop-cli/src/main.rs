@@ -766,10 +766,16 @@ async fn slash(
                 println!(
                     "\nUsage: /provider <name|id> to set the active provider (a new chat uses it)."
                 );
-            } else if sub.eq_ignore_ascii_case("test") {
-                println!(
-                    "/provider test needs the provider manager; not ported to the Rust CLI yet."
-                );
+            } else if sub.eq_ignore_ascii_case("test")
+                || sub.to_ascii_lowercase().starts_with("test ")
+            {
+                let reference = sub[4..].trim();
+                let reference = if reference.is_empty() {
+                    active.as_deref().unwrap_or("")
+                } else {
+                    reference
+                };
+                provider_test(&store, &providers, reference).await;
             } else if let Some(target) = find_provider(&providers, sub) {
                 let model = target.default_model.clone().unwrap_or_default();
                 let value = serde_json::json!({
@@ -1351,6 +1357,95 @@ fn find_provider<'a>(
                 .iter()
                 .find(|p| p.id.starts_with(reference.trim()))
         })
+}
+
+async fn provider_test(store: &Store, providers: &[loop_core::Provider], reference: &str) {
+    let target = if reference.trim().is_empty() {
+        println!("No provider configured to test.");
+        return;
+    } else {
+        match find_provider(providers, reference) {
+            Some(target) => target,
+            None => {
+                println!("Provider `{reference}` not found.");
+                return;
+            }
+        }
+    };
+    let row = match store.get_provider(&target.id).await {
+        Ok(row) => row,
+        Err(e) => {
+            println!("`{}` test failed: {e}", target.name);
+            return;
+        }
+    };
+    let requires_key =
+        !row.is_local && row.kind != "ollama" && !row.auth_method.eq_ignore_ascii_case("none");
+    let api_key = vault::Vault::load(&LoopPaths::discover())
+        .and_then(|v| v.get(&format!("provider:{}", row.id)))
+        .unwrap_or_default();
+    let stamp = db_now();
+    let setup_error = if requires_key && api_key.is_empty() {
+        Some(format!(
+            "Missing API key for {}. Add it under Settings → AI Models.",
+            row.name
+        ))
+    } else if row.auth_method.eq_ignore_ascii_case("custom-header")
+        && row.auth_header.trim().is_empty()
+    {
+        Some(format!(
+            "auth_header is required for {} when auth_method is 'custom-header'.",
+            row.name
+        ))
+    } else {
+        None
+    };
+    if let Some(error) = setup_error {
+        set_provider_test_status(&row.id, "error", &error, &stamp).await;
+        println!("`{}` test failed: {error}", row.name);
+        return;
+    }
+    let mut config = from_row(&row);
+    config.timeout_s = if row.is_local || row.kind == "ollama" {
+        config.timeout_s.min(5)
+    } else {
+        config.timeout_s.min(30)
+    };
+    let result = match Client::new(config, &api_key) {
+        Ok(client) => client.list_models().await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(models) => {
+            set_provider_test_status(&row.id, "ok", "", &stamp).await;
+            println!(
+                "`{}` connected — {} model(s) available.",
+                row.name,
+                models.len()
+            );
+        }
+        Err(e) => {
+            let error = e.to_string();
+            set_provider_test_status(&row.id, "error", &error, &stamp).await;
+            println!("`{}` test failed: {error}", row.name);
+        }
+    }
+}
+
+async fn set_provider_test_status(id: &str, status: &str, error: &str, stamp: &str) {
+    let Some(store) = write_db().await else {
+        return;
+    };
+    let error: String = error.chars().take(500).collect();
+    let _ = store
+        .execute(&format!(
+            "update providers set last_status = {}, last_error = {}, last_checked = {} where id = {}",
+            sql_text(status),
+            sql_text(&error),
+            sql_text(stamp),
+            sql_text(id)
+        ))
+        .await;
 }
 
 async fn active_provider_id(store: &Store) -> Option<String> {
