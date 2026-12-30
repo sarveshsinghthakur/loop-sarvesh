@@ -4,8 +4,8 @@
 //! `compute_next`) and the list / parse / pause / resume / delete parts of
 //! `backend/scheduling/service.py`. The background scheduler loop is not
 //! ported: tasks saved here run only when the Python app or `/schedule run`
-//! runs them. `/schedule run` executes `reminder` and `report` tasks; other
-//! kinds say that they are not ported.
+//! runs them. `/schedule run` executes `reminder`, `report` and `scan` tasks;
+//! other kinds say that they are not ported.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -954,8 +954,172 @@ async fn security_dashboard(store: &loop_storage::Store) -> String {
     )
 }
 
-/// Run one task now. `reminder` and `report` run in Rust. Other kinds say so
-/// and leave the saved task unchanged.
+fn severity_label(severity: loop_security::Severity) -> &'static str {
+    match severity {
+        loop_security::Severity::Info => "Informational",
+        loop_security::Severity::Low => "Low",
+        loop_security::Severity::Medium => "Medium",
+        loop_security::Severity::High => "High",
+        loop_security::Severity::Critical => "Critical",
+    }
+}
+
+fn collect_files(
+    root: &std::path::Path,
+    recursive: bool,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    if root.is_file() {
+        return Ok(vec![root.to_path_buf()]);
+    }
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let mut paths: Vec<std::path::PathBuf> =
+            entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        let mut subdirs = Vec::new();
+        for path in paths {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let Ok(target) = std::fs::canonicalize(&path) else {
+                    continue;
+                };
+                if target.starts_with(&real_root) && target.is_file() {
+                    out.push(path);
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                if recursive {
+                    subdirs.push(path);
+                }
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+    Ok(out)
+}
+
+/// Run a `scan` task: scan every file under params.path and save the rows.
+async fn run_scan(
+    store: &loop_storage::Store,
+    params: &serde_json::Value,
+) -> Result<String, String> {
+    let path = params
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if path.is_empty() {
+        return Err("scan task needs params.path".into());
+    }
+    let recursive = params
+        .get("recursive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let root = std::path::PathBuf::from(path);
+    if !root.exists() {
+        return Err(format!("Path does not exist: {path}"));
+    }
+    let files = collect_files(&root, recursive)?;
+    let scan_id = new_hex_id();
+    let started = Utc::now();
+    let run_sql = format!(
+        "insert into scans (id, task_id, root, recursive, source, status, stats, created_at, finished_at) \
+         values ({}, null, {}, {}, 'local', 'running', '{{}}', {}, null)",
+        sql_text(&scan_id),
+        sql_text(path),
+        if recursive { 1 } else { 0 },
+        sql_text(&db_time(started))
+    );
+    store.execute(&run_sql).await.map_err(|e| e.to_string())?;
+    let mut by_severity = serde_json::json!({
+        "Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Informational": 0
+    });
+    let mut errors: Vec<serde_json::Value> = Vec::new();
+    let mut findings_count: i64 = 0;
+    let mut scanned: i64 = 0;
+    for file in &files {
+        let report = match loop_security::scan_file_auto(file) {
+            Ok(report) => report,
+            Err(e) => {
+                errors.push(serde_json::json!({
+                    "file": file.display().to_string(),
+                    "error": e.to_string(),
+                }));
+                scanned += 1;
+                continue;
+            }
+        };
+        let status = if report.verdict == loop_security::Verdict::MaliciousDetected {
+            "confirmed"
+        } else {
+            "suspicious"
+        };
+        for finding in &report.findings {
+            let severity = severity_label(finding.severity);
+            if let Some(slot) = by_severity.get_mut(severity) {
+                *slot = serde_json::json!(slot.as_i64().unwrap_or(0) + 1);
+            }
+            findings_count += 1;
+            let evidence =
+                serde_json::json!([{ "location": finding.id, "snippet": finding.detail }]);
+            let sql = format!(
+                "insert into findings (id, scan_id, file_path, file_name, file_type, file_size, sha256, \
+                 scanner, detection_status, threat_category, severity, confidence, evidence, explanation, \
+                 remediation, auto_remediable, created_at) values ({}, {}, {}, {}, {}, {}, {}, 'loop-rust', {}, {}, {}, 'medium', {}, {}, '', 0, {})",
+                sql_text(&new_hex_id()),
+                sql_text(&scan_id),
+                sql_text(&report.path),
+                sql_text(&report.name),
+                sql_text(&report.kind_name),
+                report.size,
+                sql_text(&report.sha256),
+                sql_text(status),
+                sql_text(&finding.title),
+                sql_text(severity),
+                sql_text(&evidence.to_string()),
+                sql_text(&finding.detail),
+                sql_text(&db_time(Utc::now()))
+            );
+            let _ = store.execute(&sql).await;
+        }
+        scanned += 1;
+    }
+    let duration = (Utc::now() - started).num_milliseconds() as f64 / 1000.0;
+    let stats = serde_json::json!({
+        "total_files": files.len(),
+        "scanned": scanned,
+        "findings": findings_count,
+        "by_severity": by_severity,
+        "scanners_unavailable": {},
+        "errors": errors,
+        "duration_s": duration,
+    });
+    let finish_sql = format!(
+        "update scans set stats = {}, status = 'done', finished_at = {} where id = {}",
+        sql_text(&stats.to_string()),
+        sql_text(&db_time(Utc::now())),
+        sql_text(&scan_id)
+    );
+    store
+        .execute(&finish_sql)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!("Scan {scan_id} finished: {stats}"))
+}
+
+/// Run one task now. `reminder`, `report` and `scan` run in Rust. Other kinds
+/// say so and leave the saved task unchanged.
 #[allow(clippy::too_many_arguments)]
 async fn run_task(
     store: &loop_storage::Store,
@@ -970,19 +1134,28 @@ async fn run_task(
     if requires_approval && !approved {
         return "run failed: Task is not approved yet".to_string();
     }
-    let kind = store
+    let row = store
         .query_text(&format!(
-            "select kind from schedule_tasks where id = {}",
+            "select kind, coalesce(params,'{{}}') from schedule_tasks where id = {}",
             sql_text(id)
         ))
         .await
         .unwrap_or_default()
-        .first()
-        .and_then(|r| r.first().cloned())
+        .into_iter()
+        .next()
         .unwrap_or_default();
+    let kind = row.first().cloned().unwrap_or_default();
+    let params: serde_json::Value = row
+        .get(1)
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or(serde_json::Value::Null);
     let output = match kind.as_str() {
         "reminder" => format!("Reminder: {prompt}"),
         "report" => security_dashboard(store).await,
+        "scan" => match run_scan(store, &params).await {
+            Ok(text) => text,
+            Err(e) => return format!("run failed: {e}"),
+        },
         other => {
             return format!(
                 "run failed: scheduled task kind `{other}` needs the Python scheduler engine; not ported to Rust yet. Nothing was run."

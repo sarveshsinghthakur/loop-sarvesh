@@ -243,10 +243,11 @@ Parts that still say "not ported" in the Rust CLI:
 - `/record save` writes a workflow row. `/record replay` and running a saved
   workflow need the browser engine.
 - `/schedule` parses requests with the same rules as `nl.py` and computes the
-  next run time in the named timezone. `/schedule run` runs `reminder` tasks
-  and `report` tasks (a summary of the saved scan, finding, quarantine and
-  remediation rows); `scan`, `workflow` and `agent` tasks fail with a clear
-  message and nothing runs. The background scheduler loop is not ported: a
+  next run time in the named timezone. `/schedule run` runs `reminder` tasks,
+  `report` tasks (a summary of the saved scan, finding, quarantine and
+  remediation rows) and `scan` tasks (the Rust security checks on every file
+  under `params.path`, saved as a new scan row with `loop-rust` findings);
+  `workflow` and `agent` tasks fail with a clear message and nothing runs. The background scheduler loop is not ported: a
   saved task runs only when `/schedule run` or the Python app runs it.
 - `/computer` reads and writes the shared `computer_permissions` setting,
   the saved profiles in `operator_profiles` and the shared `operator_context`
