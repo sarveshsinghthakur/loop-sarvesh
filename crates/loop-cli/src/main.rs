@@ -896,28 +896,57 @@ async fn slash(
                         None => println!("No operator task `{id}`."),
                     }
                 }
-                "pause" | "resume" | "delete" | "run" if parts.len() > 1 => {
+                "pause" | "resume" | "stop" if parts.len() > 1 => {
                     let action = parts[0];
                     let id = parts[1];
-                    let is_schedule = !store
+                    let lookup = store
                         .query_text(&format!(
-                            "select id from schedule_tasks where id = {} or id like {} limit 1",
+                            "select id, status from operator_tasks where id = {} or id like {} order by created_at desc limit 1",
                             sql_text(id),
                             sql_text(&format!("{id}%"))
                         ))
                         .await
-                        .unwrap_or_default()
-                        .is_empty();
-                    if is_schedule {
-                        schedule::schedule_command(&format!("{action} {id}")).await;
+                        .unwrap_or_default();
+                    if let Some(row) = lookup.first() {
+                        let full_id = row.first().cloned().unwrap_or_default();
+                        let current = row.get(1).cloned().unwrap_or_default();
+                        let (status, message) = match action {
+                            "pause" => ("PAUSED", "Paused by user"),
+                            "resume" => ("RUNNING", "Resumed by user"),
+                            _ => ("CANCELLED", "Stopped by user"),
+                        };
+                        if matches!(current.as_str(), "COMPLETED" | "CANCELLED") && action != "stop"
+                        {
+                            println!(
+                                "Task {action} failed: Task {full_id} already finished as {current}"
+                            );
+                        } else if let Some(store) = write_db().await {
+                            team::set_status(
+                                &store,
+                                &full_id,
+                                status,
+                                message,
+                                serde_json::json!({}),
+                            )
+                            .await;
+                            let short: String = full_id.chars().take(8).collect();
+                            println!("Task `{short}` is now {status}.");
+                        } else {
+                            println!(
+                                "Task {action} failed: could not open the database for writing."
+                            );
+                        }
+                    } else if action == "stop" {
+                        println!("Usage: /tasks [list | pause|resume|stop <id> | report <id> | delete|run|history <id>]");
                     } else {
-                        println!(
-                            "/tasks {action} needs the operator engine for operator tasks; not ported to Rust yet."
-                        );
+                        schedule::schedule_command(&format!("{action} {id}")).await;
                     }
                 }
+                "delete" | "run" if parts.len() > 1 => {
+                    schedule::schedule_command(&format!("{} {}", parts[0], parts[1])).await;
+                }
                 other => println!(
-                    "Unknown /tasks subcommand `{other}`. Try list, history or report <id>. Pause, resume, delete and run work on scheduled tasks; the operator engine is not ported yet."
+                    "Unknown /tasks subcommand `{other}`. Try list, history, pause|resume|stop <id>, report <id>, delete|run <id>."
                 ),
             }
         }

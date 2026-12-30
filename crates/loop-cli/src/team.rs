@@ -289,7 +289,7 @@ fn report_text(
     lines.join("\n")
 }
 
-async fn set_status(
+pub(crate) async fn set_status(
     store: &Store,
     task_id: &str,
     status: &str,
