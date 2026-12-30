@@ -1055,6 +1055,8 @@ async fn slash(
         "mcp" => mcp_command(&args).await,
         "voice" => voice_command(&args).await,
         "image" => image_command(&args).await,
+        "macro" => macro_command(&args).await,
+        "record" => record_command(&args).await,
         "code" => code_command(&args),
         "doctor" => {
             let paths = LoopPaths::discover();
@@ -2212,6 +2214,1173 @@ async fn image_command(args: &str) {
         return;
     }
     println!("/image <prompt> needs the image provider key from the encrypted vault and a real HTTP call; not ported to the Rust CLI yet. The Python app still has it.");
+}
+
+fn db_now() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%d %H:%M:%S%.6f")
+        .to_string()
+}
+
+fn new_hex_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn value_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+const MACRO_STEP_TYPES: [&str; 8] = [
+    "browser",
+    "open",
+    "wait",
+    "condition",
+    "loop",
+    "approval",
+    "notify",
+    "output",
+];
+const MACRO_CONDITION_OPS: [&str; 6] = [
+    "equals",
+    "not_equals",
+    "contains",
+    "not_contains",
+    "exists",
+    "missing",
+];
+const BROWSER_ACTIONS: [&str; 7] = [
+    "navigate",
+    "click",
+    "type",
+    "press",
+    "scroll",
+    "wait",
+    "screenshot",
+];
+const SECRET_HINTS: [&str; 9] = [
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "otp",
+    "cvv",
+    "card",
+    "ssn",
+    "security-code",
+];
+
+fn validate_macro_steps(
+    steps: &serde_json::Value,
+    depth: usize,
+) -> Result<Vec<serde_json::Value>, String> {
+    if depth > 3 {
+        return Err("Macro nesting is too deep (max 3)".into());
+    }
+    let Some(list) = steps.as_array() else {
+        return Err("A macro needs at least one step".into());
+    };
+    if list.is_empty() {
+        return Err("A macro needs at least one step".into());
+    }
+    if list.len() > 200 {
+        return Err("A macro supports at most 200 steps".into());
+    }
+    let mut clean = Vec::new();
+    for (i, step) in list.iter().enumerate() {
+        let n = i + 1;
+        let Some(obj) = step.as_object() else {
+            return Err(format!("Step {n} is not an object"));
+        };
+        let kind = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !MACRO_STEP_TYPES.contains(&kind.as_str()) {
+            return Err(format!(
+                "Step {n}: unknown type '{kind}'. Use one of browser, open, wait, condition, loop, approval, notify, output"
+            ));
+        }
+        let mut out = obj.clone();
+        out.insert("type".into(), serde_json::Value::String(kind.clone()));
+        match kind.as_str() {
+            "browser" => {
+                let Some(actions) = obj.get("actions").and_then(|v| v.as_array()) else {
+                    return Err(format!("Step {n}: browser steps need actions"));
+                };
+                if actions.is_empty() {
+                    return Err(format!("Step {n}: browser steps need actions"));
+                }
+                for action in actions {
+                    let ok = action
+                        .as_object()
+                        .and_then(|a| a.get("type").and_then(|v| v.as_str()))
+                        .map(|t| BROWSER_ACTIONS.contains(&t))
+                        .unwrap_or(false);
+                    if !ok {
+                        return Err(format!("Step {n}: invalid browser action"));
+                    }
+                }
+            }
+            "open"
+                if obj
+                    .get("target")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty() =>
+            {
+                return Err(format!("Step {n}: open steps need a target"));
+            }
+            "condition" => {
+                let op = obj.get("op").and_then(|v| v.as_str()).unwrap_or("contains");
+                if !MACRO_CONDITION_OPS.contains(&op) {
+                    return Err(format!("Step {n}: unknown condition op '{op}'"));
+                }
+                if obj
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err(format!(
+                        "Step {n}: conditions need a key (context, last_output or a variable)"
+                    ));
+                }
+                let then = match obj.get("then") {
+                    Some(v) if !v.is_null() => validate_macro_steps(v, depth + 1)?,
+                    _ => Vec::new(),
+                };
+                out.insert("then".into(), serde_json::Value::Array(then));
+            }
+            "loop" => {
+                let limit = obj.get("limit").and_then(|v| v.as_i64()).unwrap_or(3);
+                if !(1..=100).contains(&limit) {
+                    return Err(format!("Step {n}: loop limit must be 1..100"));
+                }
+                let nested = validate_macro_steps(
+                    obj.get("steps").unwrap_or(&serde_json::Value::Null),
+                    depth + 1,
+                )?;
+                out.insert("limit".into(), serde_json::json!(limit));
+                out.insert("steps".into(), serde_json::Value::Array(nested));
+            }
+            "wait" => {
+                let seconds = obj.get("seconds").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                if !(0.0..=300.0).contains(&seconds) {
+                    return Err(format!("Step {n}: wait must be 0..300 seconds"));
+                }
+            }
+            "notify"
+                if obj
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty() =>
+            {
+                return Err(format!("Step {n}: notifications need a title"));
+            }
+            _ => {}
+        }
+        clean.push(serde_json::Value::Object(out));
+    }
+    Ok(clean)
+}
+
+fn validate_macro(payload: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let Some(obj) = payload.as_object() else {
+        return Err("A macro must be a JSON object".into());
+    };
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err("A macro needs a name".into());
+    }
+    let steps = validate_macro_steps(obj.get("steps").unwrap_or(&serde_json::Value::Null), 0)?;
+    let inputs_value = obj
+        .get("inputs")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    let Some(inputs_list) = inputs_value.as_array() else {
+        return Err("inputs must be a list".into());
+    };
+    let inputs: Vec<serde_json::Value> = inputs_list
+        .iter()
+        .map(|v| serde_json::Value::String(value_text(v)))
+        .collect();
+    let vars_value = obj
+        .get("variables")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let Some(vars) = vars_value.as_object() else {
+        return Err("variables must be an object".into());
+    };
+    let mut variables = serde_json::Map::new();
+    for (k, v) in vars {
+        variables.insert(k.clone(), serde_json::Value::String(value_text(v)));
+    }
+    let tags: Vec<serde_json::Value> = obj
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|t| serde_json::Value::String(value_text(t)))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "name": name,
+        "description": obj.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+        "inputs": inputs,
+        "variables": variables,
+        "steps": steps,
+        "tags": tags,
+    }))
+}
+
+async fn macro_rows(store: &Store) -> Vec<Vec<String>> {
+    store
+        .query_text("select id, name, description, inputs, variables, steps, tags from operator_macros order by name")
+        .await
+        .unwrap_or_default()
+}
+
+fn find_macro<'a>(rows: &'a [Vec<String>], reference: &str) -> Option<&'a Vec<String>> {
+    let reference = reference.trim();
+    rows.iter()
+        .find(|r| r.first().map(String::as_str) == Some(reference))
+        .or_else(|| {
+            rows.iter()
+                .find(|r| r.get(1).map(String::as_str) == Some(reference))
+        })
+        .or_else(|| {
+            rows.iter().find(|r| {
+                r.first()
+                    .map(|id| id.starts_with(reference))
+                    .unwrap_or(false)
+            })
+        })
+}
+
+fn macro_interpolate(
+    value: &str,
+    context: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str("${");
+            rest = after;
+            continue;
+        };
+        let name = &after[..end];
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
+        if valid {
+            let Some(val) = context.get(name) else {
+                return Err(format!("Macro variable '${{{name}}}' has no value"));
+            };
+            out.push_str(&value_text(val));
+        } else {
+            out.push_str("${");
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+async fn run_macro_steps(
+    store: &Store,
+    steps: &[serde_json::Value],
+    context: &serde_json::Map<String, serde_json::Value>,
+    approved: bool,
+    outputs: &mut Vec<serde_json::Value>,
+    last: &mut String,
+) -> Result<(), String> {
+    for step in steps {
+        let kind = step.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "browser" | "open" => {
+                return Err(format!(
+                    "{kind} steps need computer use; not ported to the Rust CLI yet"
+                ));
+            }
+            "wait" => {
+                let seconds = step
+                    .get("seconds")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 300.0);
+                tokio::time::sleep(std::time::Duration::from_secs_f64(seconds)).await;
+            }
+            "approval" => {
+                if !approved {
+                    return Err(format!(
+                        "Approval needed: {}",
+                        step.get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("macro approval step")
+                    ));
+                }
+            }
+            "notify" => {
+                let title = macro_interpolate(
+                    step.get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Macro"),
+                    context,
+                )?;
+                let body = macro_interpolate(
+                    step.get("body").and_then(|v| v.as_str()).unwrap_or(""),
+                    context,
+                )?;
+                let level = step
+                    .get("level")
+                    .and_then(|v| v.as_str())
+                    .filter(|l| ["info", "success", "warning", "error"].contains(l))
+                    .unwrap_or("info");
+                let id = new_hex_id();
+                let title: String = title.chars().take(300).collect();
+                let body: String = body.chars().take(8000).collect();
+                let sql = format!(
+                    "insert into operator_notifications (id, kind, title, body, level, source, read, created_at) values ({}, 'macro', {}, {}, {}, 'macro', 0, {})",
+                    sql_text(&id),
+                    sql_text(&title),
+                    sql_text(&body),
+                    sql_text(level),
+                    sql_text(&db_now()),
+                );
+                store.execute(&sql).await.map_err(|e| e.to_string())?;
+                *last = title.clone();
+                outputs.push(serde_json::json!({
+                    "id": id,
+                    "kind": "macro",
+                    "title": title,
+                    "body": body,
+                    "level": level,
+                }));
+            }
+            "output" => {
+                let text = macro_interpolate(
+                    step.get("value").and_then(|v| v.as_str()).unwrap_or(""),
+                    context,
+                )?;
+                *last = text.clone();
+                outputs.push(serde_json::json!({ "output": text }));
+            }
+            "condition" => {
+                let key = step.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let left = context
+                    .get(key)
+                    .map(value_text)
+                    .unwrap_or_else(|| last.clone());
+                let right = macro_interpolate(
+                    step.get("value").and_then(|v| v.as_str()).unwrap_or(""),
+                    context,
+                )?;
+                let op = step
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("contains");
+                let passed = match op {
+                    "equals" => left == right,
+                    "not_equals" => left != right,
+                    "contains" => left.to_lowercase().contains(&right.to_lowercase()),
+                    "not_contains" => !left.to_lowercase().contains(&right.to_lowercase()),
+                    "exists" => !left.trim().is_empty(),
+                    "missing" => left.trim().is_empty(),
+                    _ => false,
+                };
+                if !passed {
+                    break;
+                }
+                if let Some(then) = step.get("then").and_then(|v| v.as_array()) {
+                    if !then.is_empty() {
+                        Box::pin(run_macro_steps(
+                            store, then, context, approved, outputs, last,
+                        ))
+                        .await?;
+                    }
+                }
+            }
+            "loop" => {
+                let limit = step.get("limit").and_then(|v| v.as_i64()).unwrap_or(3);
+                let nested = step
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for iteration in 1..=limit {
+                    let mut inner = context.clone();
+                    inner.insert(
+                        "iteration".into(),
+                        serde_json::Value::String(iteration.to_string()),
+                    );
+                    Box::pin(run_macro_steps(
+                        store, &nested, &inner, approved, outputs, last,
+                    ))
+                    .await?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn macro_run(store: &Store, row: &[String], rest: &str) {
+    let name = row.get(1).cloned().unwrap_or_default();
+    let description = row.get(2).cloned().unwrap_or_default();
+    let steps: Vec<serde_json::Value> = row
+        .get(5)
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let mut context = serde_json::Map::new();
+    if let Some(vars) = row
+        .get(4)
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+    {
+        for (k, v) in vars {
+            context.insert(k, v);
+        }
+    }
+    let mut approved = false;
+    let mut given: Vec<(String, String)> = Vec::new();
+    for token in rest.split_whitespace() {
+        if token == "--approve" {
+            approved = true;
+        } else if let Some((k, v)) = token.split_once('=') {
+            given.push((k.to_string(), v.to_string()));
+        }
+    }
+    let declared: Vec<String> = row
+        .get(3)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default();
+    let missing: Vec<String> = declared
+        .iter()
+        .filter(|name| !given.iter().any(|(k, _)| k == *name))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        println!("Missing macro inputs: {}", missing.join(", "));
+        return;
+    }
+    for (k, v) in given {
+        context.insert(k, serde_json::Value::String(v));
+    }
+    let task_id = new_hex_id();
+    let now = db_now();
+    let task_steps: Vec<serde_json::Value> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            serde_json::json!({
+                "title": format!("Step {}: {}", i + 1, s.get("type").and_then(|v| v.as_str()).unwrap_or("")),
+                "status": "pending",
+            })
+        })
+        .collect();
+    let insert_task = format!(
+        "insert into operator_tasks (id, name, objective, kind, status, agent, environment, steps, current_step, retries, paused, cancelled, checkpoint, result, error, created_at, started_at) values ({}, {}, {}, 'macro', 'RUNNING', 'operator', 'computer', {}, 0, 0, 0, 0, '{{}}', '{{}}', '', {}, {})",
+        sql_text(&task_id),
+        sql_text(&format!("Macro: {name}")),
+        sql_text(&description),
+        sql_text(&serde_json::Value::Array(task_steps).to_string()),
+        sql_text(&now),
+        sql_text(&now),
+    );
+    if let Err(e) = store.execute(&insert_task).await {
+        println!("Could not create the macro task: {e}");
+        return;
+    }
+    let mut outputs = Vec::new();
+    let mut last = String::new();
+    let result = run_macro_steps(store, &steps, &context, approved, &mut outputs, &mut last).await;
+    let (status, error) = match &result {
+        Ok(()) => ("COMPLETED", String::new()),
+        Err(e) => ("FAILED", e.clone()),
+    };
+    let payload = serde_json::json!({ "ok": result.is_ok(), "error": error, "outputs": outputs });
+    let update = format!(
+        "update operator_tasks set status = {}, error = {}, result = {}, finished_at = {} where id = {}",
+        sql_text(status),
+        sql_text(&error),
+        sql_text(&payload.to_string()),
+        sql_text(&db_now()),
+        sql_text(&task_id),
+    );
+    let _ = store.execute(&update).await;
+    println!("Macro `{name}` (task {}) {status}", &task_id[..8]);
+    for item in &outputs {
+        if let Some(text) = item.get("output") {
+            println!("  output: {}", value_text(text));
+        } else if let Some(title) = item.get("title") {
+            println!("  notify: {}", value_text(title));
+        }
+    }
+    if !error.is_empty() {
+        println!("  error: {error}");
+    }
+}
+
+async fn macro_command(args: &str) {
+    let raw = args.trim();
+    let sub = raw
+        .split_whitespace()
+        .next()
+        .unwrap_or("list")
+        .to_ascii_lowercase();
+    let rest = raw[raw.split_whitespace().next().map(str::len).unwrap_or(0)..].trim();
+    match sub.as_str() {
+        "list" => {
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return;
+            };
+            let rows = macro_rows(&store).await;
+            if rows.is_empty() {
+                println!("No macros saved yet.");
+                println!("Run: /macro create {{\"name\": ..., \"steps\": [...]}}");
+                return;
+            }
+            println!("Macros  {}", rows.len());
+            for row in &rows {
+                let id: String = row.first().cloned().unwrap_or_default();
+                let name = row.get(1).cloned().unwrap_or_default();
+                let steps = row
+                    .get(5)
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .and_then(|v| v.as_array().map(Vec::len))
+                    .unwrap_or(0);
+                let inputs: Vec<String> = row
+                    .get(3)
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let suffix = if inputs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" - inputs: {}", inputs.join(", "))
+                };
+                println!(
+                    "  {} - {name} - {steps} step(s){suffix}",
+                    id.chars().take(8).collect::<String>()
+                );
+            }
+            println!("\nRun: /macro run <name|id> [key=value ...] --approve - create: /macro create {{json}}.");
+        }
+        "show" => {
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return;
+            };
+            let rows = macro_rows(&store).await;
+            let Some(row) = find_macro(&rows, rest) else {
+                println!("Macro not found.");
+                return;
+            };
+            let parse = |i: usize, fallback: &str| {
+                row.get(i)
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .unwrap_or_else(|| serde_json::json!(fallback))
+            };
+            let item = serde_json::json!({
+                "id": row.first(),
+                "name": row.get(1),
+                "description": row.get(2),
+                "inputs": parse(3, "[]"),
+                "variables": parse(4, "{}"),
+                "steps": parse(5, "[]"),
+                "tags": parse(6, "[]"),
+            });
+            match serde_json::to_string_pretty(&item) {
+                Ok(text) => println!("{}", text.chars().take(8000).collect::<String>()),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "delete" | "rm" => {
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let rows = macro_rows(&store).await;
+            let Some(row) = find_macro(&rows, rest) else {
+                println!("Macro not found.");
+                return;
+            };
+            let Some(id) = row.first().and_then(|i| safe_id(i)) else {
+                println!("Macro id is not valid.");
+                return;
+            };
+            match store
+                .execute(&format!(
+                    "delete from operator_macros where id = {}",
+                    sql_text(id)
+                ))
+                .await
+            {
+                Ok(_) => println!(
+                    "Deleted macro `{}`.",
+                    row.get(1).cloned().unwrap_or_default()
+                ),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "create" => {
+            if rest.is_empty() {
+                println!("Usage: /macro create {{\"name\": ..., \"steps\": [...]}}");
+                return;
+            }
+            let payload: serde_json::Value = match serde_json::from_str(rest) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("Invalid JSON: {e}");
+                    return;
+                }
+            };
+            let clean = match validate_macro(&payload) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("error: {e}");
+                    return;
+                }
+            };
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let rows = macro_rows(&store).await;
+            let name = clean
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if rows
+                .iter()
+                .any(|r| r.get(1).map(String::as_str) == Some(name.as_str()))
+            {
+                println!("A macro with that name already exists");
+                return;
+            }
+            let id = new_hex_id();
+            let now = db_now();
+            let field = |key: &str| {
+                clean
+                    .get(key)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+                    .to_string()
+            };
+            let sql = format!(
+                "insert into operator_macros (id, name, description, inputs, variables, steps, tags, created_at, updated_at) values ({}, {}, {}, {}, {}, {}, {}, {}, {})",
+                sql_text(&id),
+                sql_text(&name),
+                sql_text(clean.get("description").and_then(|v| v.as_str()).unwrap_or("")),
+                sql_text(&field("inputs")),
+                sql_text(&field("variables")),
+                sql_text(&field("steps")),
+                sql_text(&field("tags")),
+                sql_text(&now),
+                sql_text(&now),
+            );
+            match store.execute(&sql).await {
+                Ok(_) => println!("Created macro `{name}` ({}).", &id[..8]),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "run" => {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let reference = parts.next().unwrap_or("").trim();
+            let extra = parts.next().unwrap_or("").trim();
+            if reference.is_empty() {
+                println!("Usage: /macro run <name|id> [key=value ...] --approve");
+                return;
+            }
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let rows = macro_rows(&store).await;
+            let Some(row) = find_macro(&rows, reference).cloned() else {
+                println!("Macro not found.");
+                return;
+            };
+            macro_run(&store, &row, extra).await;
+        }
+        other => {
+            println!("Unknown /macro subcommand `{other}`. Try list, show, create, delete or run.")
+        }
+    }
+}
+
+fn record_actions(events: &serde_json::Value) -> Vec<serde_json::Value> {
+    events
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|e| {
+                    let kind = e.get("type").and_then(|v| v.as_str())?;
+                    if !BROWSER_ACTIONS.contains(&kind) {
+                        return None;
+                    }
+                    Some(serde_json::json!({
+                        "type": kind,
+                        "target": e.get("target").and_then(|v| v.as_str()).unwrap_or(""),
+                        "value": e.get("value").and_then(|v| v.as_str()).unwrap_or(""),
+                        "description": e.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn record_script(actions: &[serde_json::Value]) -> String {
+    let quote = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    let mut lines = vec![
+        "\"\"\"Generated by LOOP workflow recorder. Review before running.\"\"\"".to_string(),
+        "import asyncio".to_string(),
+        String::new(),
+        "from playwright.async_api import async_playwright".to_string(),
+        String::new(),
+        String::new(),
+        "async def main() -> None:".to_string(),
+        "    async with async_playwright() as p:".to_string(),
+        "        browser = await p.chromium.launch(headless=True)".to_string(),
+        "        page = await browser.new_page()".to_string(),
+    ];
+    for a in actions {
+        let kind = a.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let target = a.get("target").and_then(|v| v.as_str()).unwrap_or("");
+        let value = a.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "navigate" => lines.push(format!("        await page.goto({})", quote(target))),
+            "click" => lines.push(format!("        await page.click({})", quote(target))),
+            "type" => {
+                if value == "[redacted]" {
+                    lines.push(format!(
+                        "        # REDACTED: fill {} manually",
+                        quote(target)
+                    ));
+                } else {
+                    lines.push(format!(
+                        "        await page.fill({}, {})",
+                        quote(target),
+                        quote(value)
+                    ));
+                }
+            }
+            "press" => {
+                let key = if value.is_empty() { "Enter" } else { value };
+                lines.push(format!("        await page.keyboard.press({})", quote(key)));
+            }
+            "scroll" => {
+                let amount = value.parse::<f64>().unwrap_or(600.0) as i64;
+                lines.push(format!("        await page.mouse.wheel(0, {amount})"));
+            }
+            "wait" => {
+                let seconds = value.parse::<f64>().unwrap_or(1.0);
+                lines.push(format!(
+                    "        await page.wait_for_timeout(int({seconds} * 1000))"
+                ));
+            }
+            "screenshot" => lines.push(
+                "        await page.screenshot(path='screenshot.png', full_page=True)".to_string(),
+            ),
+            _ => {}
+        }
+        lines.push("        await page.wait_for_timeout(150)".to_string());
+    }
+    lines.push("        await browser.close()".to_string());
+    lines.push(String::new());
+    lines.push(String::new());
+    lines.push("if __name__ == '__main__':".to_string());
+    lines.push("    asyncio.run(main())".to_string());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn record_instruction(actions: &[serde_json::Value]) -> String {
+    let mut parts = Vec::new();
+    for a in actions {
+        let kind = a.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let target = a.get("target").and_then(|v| v.as_str()).unwrap_or("");
+        let value = a.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "navigate" => parts.push(format!("Open {target}")),
+            "click" => parts.push(format!("click \"{target}\"")),
+            "type" => {
+                if value == "[redacted]" {
+                    parts.push(format!("type \"[redacted]\" into \"{target}\""));
+                } else {
+                    parts.push(format!("type \"{value}\" into \"{target}\""));
+                }
+            }
+            "press" => parts.push(format!("press \"{value}\"")),
+            "scroll" => {
+                let amount = value.parse::<f64>().unwrap_or(600.0).abs() as i64;
+                parts.push(format!("scroll down {amount}"));
+            }
+            "wait" => parts.push(format!("wait {value}")),
+            "screenshot" => parts.push("take a screenshot".to_string()),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        "The recording is empty.".to_string()
+    } else {
+        format!("{}.", parts.join("; "))
+    }
+}
+
+async fn record_rows(store: &Store) -> Vec<Vec<String>> {
+    store
+        .query_text("select id, name, status, events, redacted, workflow_id, created_at from operator_recordings order by created_at desc")
+        .await
+        .unwrap_or_default()
+}
+
+fn find_recording<'a>(rows: &'a [Vec<String>], reference: &str) -> Option<&'a Vec<String>> {
+    rows.iter()
+        .find(|r| r.first().map(String::as_str) == Some(reference))
+        .or_else(|| {
+            rows.iter().find(|r| {
+                r.first()
+                    .map(|id| id.starts_with(reference))
+                    .unwrap_or(false)
+            })
+        })
+}
+
+fn find_active_recording(rows: &[Vec<String>]) -> Option<&Vec<String>> {
+    rows.iter()
+        .find(|r| matches!(r.get(2).map(String::as_str), Some("recording" | "paused")))
+}
+
+async fn record_command(args: &str) {
+    let raw = args.trim();
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let sub = tokens
+        .first()
+        .copied()
+        .unwrap_or("list")
+        .to_ascii_lowercase();
+    let rest = tokens.first().map(|t| raw[t.len()..].trim()).unwrap_or("");
+    match sub.as_str() {
+        "list" => {
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return;
+            };
+            let rows = record_rows(&store).await;
+            if rows.is_empty() {
+                println!("No recordings yet.");
+                return;
+            }
+            println!("Recordings  {}", rows.len());
+            for row in &rows {
+                let id: String = row.first().cloned().unwrap_or_default();
+                let events: Vec<serde_json::Value> = row
+                    .get(3)
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                println!(
+                    "  {} - {} - {} - {} event(s) - {} redacted",
+                    id.chars().take(8).collect::<String>(),
+                    row.get(1).cloned().unwrap_or_default(),
+                    row.get(2).cloned().unwrap_or_default(),
+                    events.len(),
+                    row.get(4).cloned().unwrap_or_default(),
+                );
+            }
+            if let Some(active) = find_active_recording(&rows) {
+                let id: String = active.first().cloned().unwrap_or_default();
+                println!(
+                    "\nActive: {} ({}).",
+                    id.chars().take(8).collect::<String>(),
+                    active.get(2).cloned().unwrap_or_default()
+                );
+            }
+            println!("\nStart: /record start <name> - stop: /record stop - save: /record save <name>.");
+        }
+        "start" => {
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let rows = record_rows(&store).await;
+            if let Some(active) = find_active_recording(&rows) {
+                println!(
+                    "Recording '{}' is already {}. Stop it first.",
+                    active.get(1).cloned().unwrap_or_default(),
+                    active.get(2).cloned().unwrap_or_default()
+                );
+                return;
+            }
+            let name = if rest.is_empty() { "Recording" } else { rest };
+            let id = new_hex_id();
+            let now = db_now();
+            let sql = format!(
+                "insert into operator_recordings (id, name, status, events, redacted, workflow_id, created_at, updated_at) values ({}, {}, 'recording', '[]', 0, '', {}, {})",
+                sql_text(&id),
+                sql_text(name),
+                sql_text(&now),
+                sql_text(&now),
+            );
+            match store.execute(&sql).await {
+                Ok(_) => println!(
+                    "Recording `{}` started. Add events with /record add ... then /record save.",
+                    &id[..8]
+                ),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "pause" | "resume" | "stop" => {
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let rows = record_rows(&store).await;
+            let Some(active) = find_active_recording(&rows) else {
+                println!("No active recording");
+                return;
+            };
+            let Some(id) = active.first().and_then(|i| safe_id(i)) else {
+                println!("Recording id is not valid.");
+                return;
+            };
+            let status = match sub.as_str() {
+                "pause" => "paused",
+                "resume" => "recording",
+                _ => "stopped",
+            };
+            let sql = format!(
+                "update operator_recordings set status = {}, updated_at = {} where id = {}",
+                sql_text(status),
+                sql_text(&db_now()),
+                sql_text(id),
+            );
+            match store.execute(&sql).await {
+                Ok(_) => println!("Recording `{}` is now {status}.", &id[..8]),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "add" => {
+            if tokens.len() < 3 {
+                println!("Usage: /record add <type> <target> [:: value]");
+                return;
+            }
+            let kind = tokens[1].to_ascii_lowercase();
+            if !BROWSER_ACTIONS.contains(&kind.as_str()) {
+                println!(
+                    "Unsupported action '{}'. Use one of navigate, click, type, press, scroll, wait, screenshot",
+                    tokens[1]
+                );
+                return;
+            }
+            let remainder = raw.splitn(3, char::is_whitespace).nth(2).unwrap_or("");
+            let (target, value) = match remainder.split_once("::") {
+                Some((t, v)) => (t.trim(), v.trim()),
+                None => (remainder.trim(), ""),
+            };
+            let description = format!("{kind} {target}");
+            let hint = format!("{target} {description}").to_lowercase();
+            let secret = kind == "type" && SECRET_HINTS.iter().any(|h| hint.contains(h));
+            let value = if secret { "[redacted]" } else { value };
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let rows = record_rows(&store).await;
+            let Some(row) = rows
+                .iter()
+                .find(|r| r.get(2).map(String::as_str) == Some("recording"))
+            else {
+                println!("Recording is not active");
+                return;
+            };
+            let Some(id) = row.first().and_then(|i| safe_id(i)) else {
+                println!("Recording id is not valid.");
+                return;
+            };
+            let mut events: Vec<serde_json::Value> = row
+                .get(3)
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            events.push(serde_json::json!({
+                "type": kind,
+                "target": target,
+                "value": value,
+                "description": description,
+                "url": "",
+                "sensitive": secret,
+                "ts": chrono::Utc::now().to_rfc3339(),
+            }));
+            let redacted: i64 = row
+                .get(4)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+                + i64::from(secret);
+            let sql = format!(
+                "update operator_recordings set events = {}, redacted = {redacted}, updated_at = {} where id = {}",
+                sql_text(&serde_json::Value::Array(events.clone()).to_string()),
+                sql_text(&db_now()),
+                sql_text(id),
+            );
+            match store.execute(&sql).await {
+                Ok(_) => println!("Recorded {kind}. {} event(s) so far.", events.len()),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "show" | "script" | "instruction" | "save" | "replay" => {
+            let reference = if sub == "save" {
+                rest
+            } else {
+                tokens.get(1).copied().unwrap_or("")
+            };
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return;
+            };
+            let rows = record_rows(&store).await;
+            let row = if sub == "save" {
+                find_active_recording(&rows).cloned().or_else(|| {
+                    rows.iter()
+                        .find(|r| r.get(2).map(String::as_str) == Some("stopped"))
+                        .cloned()
+                })
+            } else {
+                find_recording(&rows, reference).cloned()
+            };
+            let Some(row) = row else {
+                if sub == "save" {
+                    println!("No recording to save.");
+                } else {
+                    println!("Recording not found.");
+                }
+                return;
+            };
+            let events: serde_json::Value = row
+                .get(3)
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| serde_json::json!([]));
+            match sub.as_str() {
+                "show" => {
+                    let item = serde_json::json!({
+                        "id": row.first(),
+                        "name": row.get(1),
+                        "status": row.get(2),
+                        "events": events,
+                        "event_count": events.as_array().map(Vec::len).unwrap_or(0),
+                        "redacted": row.get(4),
+                        "workflow_id": row.get(5),
+                        "created_at": row.get(6),
+                    });
+                    match serde_json::to_string_pretty(&item) {
+                        Ok(text) => println!("{}", text.chars().take(8000).collect::<String>()),
+                        Err(e) => println!("error: {e}"),
+                    }
+                }
+                "script" => {
+                    println!("{}", record_script(&record_actions(&events)));
+                }
+                "instruction" => {
+                    println!("{}", record_instruction(&record_actions(&events)));
+                }
+                "replay" => {
+                    println!("/record replay needs the browser engine; not ported to the Rust CLI yet. The Python app still has it. Saved recordings can be replayed there.");
+                }
+                _ => {
+                    // save
+                    let actions = record_actions(&events);
+                    if actions.is_empty() {
+                        println!("Nothing to save: the recording has no browser actions");
+                        return;
+                    }
+                    let note = if actions
+                        .iter()
+                        .any(|a| a.get("value").and_then(|v| v.as_str()) == Some("[redacted]"))
+                    {
+                        "One or more fields were redacted. Fill those fields manually when the workflow reaches them."
+                    } else {
+                        "Review the recorded browser actions before the first run."
+                    };
+                    let steps = serde_json::json!([
+                        { "type": "approval", "message": note },
+                        { "type": "browser", "actions": actions },
+                    ]);
+                    let name = if rest.is_empty() {
+                        row.get(1).cloned().unwrap_or_default()
+                    } else {
+                        rest.to_string()
+                    };
+                    let Some(recording_id) = row.first().and_then(|i| safe_id(i)) else {
+                        println!("Recording id is not valid.");
+                        return;
+                    };
+                    let count = events.as_array().map(Vec::len).unwrap_or(0);
+                    let Some(store) = write_db().await else {
+                        println!("Could not open the database for writing.");
+                        return;
+                    };
+                    let workflow_id = new_hex_id();
+                    let now = db_now();
+                    let trigger = serde_json::json!({
+                        "type": "manual",
+                        "tags": [],
+                        "source": "recording",
+                        "recording_id": recording_id,
+                    });
+                    let insert = format!(
+                        "insert into workflows (id, name, description, trigger, steps, enabled, created_at, updated_at) values ({}, {}, {}, {}, {}, 1, {}, {})",
+                        sql_text(&workflow_id),
+                        sql_text(&name),
+                        sql_text(&format!("Recorded workflow with {count} events")),
+                        sql_text(&trigger.to_string()),
+                        sql_text(&steps.to_string()),
+                        sql_text(&now),
+                        sql_text(&now),
+                    );
+                    if let Err(e) = store.execute(&insert).await {
+                        println!("error: {e}");
+                        return;
+                    }
+                    let update = format!(
+                        "update operator_recordings set workflow_id = {}, status = 'stopped', updated_at = {} where id = {}",
+                        sql_text(&workflow_id),
+                        sql_text(&now),
+                        sql_text(recording_id),
+                    );
+                    let _ = store.execute(&update).await;
+                    println!(
+                        "Saved workflow `{}` ({name}) with {} step(s). Running it needs the browser engine; not ported to the Rust CLI yet.",
+                        &workflow_id[..8],
+                        steps.as_array().map(Vec::len).unwrap_or(0)
+                    );
+                }
+            }
+        }
+        other => println!(
+            "Unknown /record subcommand `{other}`. Try start, pause, resume, stop, add, save, list, show, script or instruction."
+        ),
+    }
 }
 
 fn print_help() {

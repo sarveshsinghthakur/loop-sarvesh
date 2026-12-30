@@ -225,13 +225,22 @@ file behind. Nothing scans the file yet, so the command says so.
 Ready also: `/provider`, `/agent`, `/connectors`, `/tasks`, `/reports`,
 `/notifications`, `/workflows`, `/workflow`, `/plugins`, `/mcp` (list, add,
 remove, enable, disable), `/code analyze`, `/theme` (list, set, show), `/voice`
-(status, on, off) and `/image` (config, history).
+(status, on, off), `/image` (config, history), `/record` (start, pause, resume,
+stop, add, save, list, show, script, instruction) and `/macro` (list, show,
+create, delete, run).
 
-Still `later` (9): `/schedule`, `/stt`, `/mic`, `/call`, `/computer`, `/record`,
-`/macro`, `/plan`, `/team`. Each one needs a backend that is not in Rust yet:
-the scheduler and operator engines, speech and voice providers, phone calls,
-computer use, image and voice generation over HTTP, workflow recording and
-macros, and the multi-agent team runner.
+Still `later` (7): `/schedule`, `/stt`, `/mic`, `/call`, `/computer`, `/plan`,
+`/team`. Each one needs a backend that is not in Rust yet: the scheduler and
+operator engines, speech and voice providers, phone calls, computer use, image
+and voice generation over HTTP, the multi-agent team runner and the task
+planner.
+
+Parts that still say "not ported" in the Rust CLI:
+- `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition` and
+  `loop` steps. `browser` and `open` steps need computer use. A macro with
+  those steps fails with that message and marks its task FAILED.
+- `/record save` writes a workflow row. `/record replay` and running a saved
+  workflow need the browser engine.
 
 ### GUI screens
 

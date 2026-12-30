@@ -308,7 +308,8 @@ impl App {
                 });
             }
             "provider" | "agent" | "connectors" | "tasks" | "workflows" | "workflow"
-            | "reports" | "notifications" | "plugins" | "mcp" | "code" | "voice" | "image" => {
+            | "reports" | "notifications" | "plugins" | "mcp" | "code" | "voice" | "image"
+            | "macro" | "record" => {
                 self.lines.push(Line {
                     who: "note".into(),
                     text: format!(

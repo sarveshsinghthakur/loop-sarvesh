@@ -511,7 +511,7 @@ impl App {
                     "/plugins needs the terminal. Run it with `loop-rs chat`.".to_string(),
                 ));
             }
-            "scan" | "run" | "export" | "mcp" | "code" | "voice" | "image" => {
+            "scan" | "run" | "export" | "mcp" | "code" | "voice" | "image" | "macro" | "record" => {
                 self.lines.push((
                     "note".to_string(),
                     format!(

@@ -139,8 +139,8 @@ pub const COMMANDS: &[Command] = &[
     ready("code", "analyze", "Coding agent", "Actions", &[]),
     ready("workflow", "[list]", "Run a workflow", "Actions", &[]),
     ready("workflows", "[list]", "Workflow library", "Actions", &[]),
-    later("record", "[start]", "Record a workflow", "Actions", &[]),
-    later("macro", "[list]", "Run a saved macro", "Actions", &[]),
+    ready("record", "[start]", "Record a workflow", "Actions", &[]),
+    ready("macro", "[list]", "Run a saved macro", "Actions", &[]),
     later(
         "plan",
         "<objective>",
