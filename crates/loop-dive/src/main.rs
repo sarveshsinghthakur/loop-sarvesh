@@ -7,6 +7,7 @@ async fn main() -> eframe::Result<()> {
     let paths = LoopPaths::discover();
     let db_path = paths.database();
     let mut app = loop_gui::load(db_path.clone()).await;
+    app.compact = true;
 
     if let Ok(client) = loop_gui::build_client(&db_path).await {
         let model = client.config().model_or(None);
@@ -47,7 +48,12 @@ async fn main() -> eframe::Result<()> {
                         Command::Prompt(prompt) => {
                             if let (Some(store), None) = (&store, conversation_id.as_ref()) {
                                 if let Ok(id) = store
-                                    .create_conversation("Loop-Dive", "assistant", &model_for_worker, None)
+                                    .create_conversation(
+                                        "Loop-Dive",
+                                        "assistant",
+                                        &model_for_worker,
+                                        None,
+                                    )
                                     .await
                                 {
                                     conversation_id = Some(id);
@@ -55,7 +61,12 @@ async fn main() -> eframe::Result<()> {
                             }
                             if let (Some(store), Some(id)) = (&store, conversation_id.as_deref()) {
                                 let _ = store
-                                    .append_message(id, loop_core::Role::User, &prompt, Some(&model_for_worker))
+                                    .append_message(
+                                        id,
+                                        loop_core::Role::User,
+                                        &prompt,
+                                        Some(&model_for_worker),
+                                    )
                                     .await;
                             }
                             let answer = chat
@@ -65,9 +76,16 @@ async fn main() -> eframe::Result<()> {
                                 .await;
                             match answer {
                                 Ok(text) => {
-                                    if let (Some(store), Some(id)) = (&store, conversation_id.as_deref()) {
+                                    if let (Some(store), Some(id)) =
+                                        (&store, conversation_id.as_deref())
+                                    {
                                         let _ = store
-                                            .append_message(id, loop_core::Role::Assistant, &text, Some(&model_for_worker))
+                                            .append_message(
+                                                id,
+                                                loop_core::Role::Assistant,
+                                                &text,
+                                                Some(&model_for_worker),
+                                            )
                                             .await;
                                     }
                                     let _ = update_tx.send(Update::Done);

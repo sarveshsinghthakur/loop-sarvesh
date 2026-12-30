@@ -70,6 +70,8 @@ pub struct App {
     pub command_tx: Option<Sender<Command>>,
     pub update_rx: Option<Receiver<Update>>,
     pub palette_index: usize,
+    /// Small window mode: chat only, no tabs and no sessions sidebar.
+    pub compact: bool,
 }
 
 impl eframe::App for App {
@@ -84,6 +86,11 @@ impl eframe::App for App {
 
         egui::Panel::top("header").show(ui, |ui| {
             ui.horizontal(|ui| {
+                if self.compact {
+                    ui.heading("Loop-Dive");
+                    ui.label(format!("model: {}", self.model));
+                    return;
+                }
                 ui.heading("LOOP");
                 ui.label(format!("model: {}", self.model));
                 ui.separator();
@@ -101,6 +108,10 @@ impl eframe::App for App {
             });
         });
 
+        if self.compact {
+            self.draw_chat(ui);
+            return;
+        }
         match self.tab {
             Tab::Chat => self.draw_chat(ui),
             Tab::History => self.draw_history(ui),
@@ -113,14 +124,16 @@ impl eframe::App for App {
 
 impl App {
     fn draw_chat(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("sessions").show(ui, |ui| {
-            ui.heading("Sessions");
-            for (i, title) in self.sessions.iter().enumerate() {
-                if ui.selectable_label(i == self.selected, title).clicked() {
-                    self.selected = i;
+        if !self.compact {
+            egui::Panel::left("sessions").show(ui, |ui| {
+                ui.heading("Sessions");
+                for (i, title) in self.sessions.iter().enumerate() {
+                    if ui.selectable_label(i == self.selected, title).clicked() {
+                        self.selected = i;
+                    }
                 }
-            }
-        });
+            });
+        }
 
         egui::CentralPanel::default_margins().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -146,7 +159,8 @@ impl App {
                     self.submit();
                 }
                 if ui.button("Copy").clicked() {
-                    if let Some((_, text)) = self.lines.iter().rev().find(|(who, _)| who == "loop") {
+                    if let Some((_, text)) = self.lines.iter().rev().find(|(who, _)| who == "loop")
+                    {
                         ui.ctx().copy_text(text.clone());
                         self.status = "Copied last answer.".to_string();
                     } else {
@@ -233,7 +247,10 @@ impl App {
         if cmd.state == commands::State::NotPorted {
             self.lines.push((
                 "note".to_string(),
-                format!("/{} is not ported to the GUI yet. It works in the Python app.", cmd.name),
+                format!(
+                    "/{} is not ported to the GUI yet. It works in the Python app.",
+                    cmd.name
+                ),
             ));
             self.input.clear();
             return;
@@ -259,8 +276,10 @@ impl App {
                             self.sending = true;
                             self.status = "Switching model...".to_string();
                         } else {
-                            self.lines
-                                .push(("note".to_string(), "The model worker is gone.".to_string()));
+                            self.lines.push((
+                                "note".to_string(),
+                                "The model worker is gone.".to_string(),
+                            ));
                         }
                     } else {
                         self.model = args.clone();
@@ -287,7 +306,11 @@ impl App {
             "doctor" => {
                 self.lines.push((
                     "note".to_string(),
-                    format!("loop-gui  {}  model  {}", env!("CARGO_PKG_VERSION"), self.model),
+                    format!(
+                        "loop-gui  {}  model  {}",
+                        env!("CARGO_PKG_VERSION"),
+                        self.model
+                    ),
                 ));
             }
             "new" => {
@@ -320,8 +343,10 @@ impl App {
                 ));
             }
             other => {
-                self.lines
-                    .push(("note".to_string(), format!("/{other} is not handled in the GUI yet.")));
+                self.lines.push((
+                    "note".to_string(),
+                    format!("/{other} is not handled in the GUI yet."),
+                ));
             }
         }
     }
@@ -334,7 +359,12 @@ impl App {
         if !self.palette_open() {
             return Vec::new();
         }
-        let query = self.input.trim_start_matches('/').split_whitespace().next().unwrap_or("");
+        let query = self
+            .input
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
         commands::filter(query)
     }
 
@@ -413,10 +443,15 @@ impl App {
                     Ok(()) => {
                         self.status = "Setting saved.".to_string();
                         // Update local list.
-                        if let Some(pos) = self.settings.iter().position(|(k, _)| k == &self.setting_key) {
+                        if let Some(pos) = self
+                            .settings
+                            .iter()
+                            .position(|(k, _)| k == &self.setting_key)
+                        {
                             self.settings[pos].1 = self.setting_value.clone();
                         } else {
-                            self.settings.push((self.setting_key.clone(), self.setting_value.clone()));
+                            self.settings
+                                .push((self.setting_key.clone(), self.setting_value.clone()));
                             self.settings.sort();
                         }
                     }
@@ -454,7 +489,9 @@ impl App {
                     .build()
                     .map_err(|e| e.to_string())?;
                 rt.block_on(async {
-                    let store = Store::open(db_path.as_ref().unwrap()).await.map_err(|e| e.to_string())?;
+                    let store = Store::open(db_path.as_ref().unwrap())
+                        .await
+                        .map_err(|e| e.to_string())?;
                     let msgs = store.list_messages(&id).await.map_err(|e| e.to_string())?;
                     Ok(msgs
                         .into_iter()
@@ -550,7 +587,10 @@ impl App {
                                 let store = Store::open_rw(db.as_ref().unwrap())
                                     .await
                                     .map_err(|e| e.to_string())?;
-                                store.set_conversation_title(&id, &title).await.map_err(|e| e.to_string())
+                                store
+                                    .set_conversation_title(&id, &title)
+                                    .await
+                                    .map_err(|e| e.to_string())
                             })
                         })();
                         let _ = tx.send(res);
@@ -572,7 +612,10 @@ impl App {
                                 let store = Store::open_rw(db.as_ref().unwrap())
                                     .await
                                     .map_err(|e| e.to_string())?;
-                                store.delete_conversation(&id).await.map_err(|e| e.to_string())
+                                store
+                                    .delete_conversation(&id)
+                                    .await
+                                    .map_err(|e| e.to_string())
                             })
                         })();
                         let _ = tx.send(res);
@@ -685,14 +728,16 @@ impl App {
             }
             ui.separator();
             ui.label("stored settings");
-            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                for (k, v) in &self.settings {
-                    ui.label(format!("{k} = {v}"));
-                }
-                if self.settings.is_empty() {
-                    ui.label("(none)");
-                }
-            });
+            egui::ScrollArea::vertical()
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for (k, v) in &self.settings {
+                        ui.label(format!("{k} = {v}"));
+                    }
+                    if self.settings.is_empty() {
+                        ui.label("(none)");
+                    }
+                });
             ui.separator();
             ui.label("save a setting");
             ui.horizontal(|ui| {
@@ -722,7 +767,10 @@ impl App {
                             let store = Store::open(db_path.as_ref().unwrap())
                                 .await
                                 .map_err(|e| e.to_string())?;
-                            store.set_setting(&key, &value).await.map_err(|e| e.to_string())
+                            store
+                                .set_setting(&key, &value)
+                                .await
+                                .map_err(|e| e.to_string())
                         })
                     })();
                     let _ = tx.send(res);
@@ -751,20 +799,28 @@ impl App {
                 self.scan_result = "Scanning...".to_string();
                 std::thread::spawn(move || {
                     let res = (|| -> String {
-                        let report = match loop_security::scan_file_auto(std::path::Path::new(&path)) {
-                            Ok(r) => r,
-                            Err(e) => return format!("error: {e}"),
-                        };
+                        let report =
+                            match loop_security::scan_file_auto(std::path::Path::new(&path)) {
+                                Ok(r) => r,
+                                Err(e) => return format!("error: {e}"),
+                            };
                         let mut out = String::new();
                         out.push_str(&format!("name     {}\n", report.name));
                         out.push_str(&format!("sha256   {}\n", report.sha256));
-                        out.push_str(&format!("kind     {} ({})\n", report.kind_name, report.mime));
+                        out.push_str(&format!(
+                            "kind     {} ({})\n",
+                            report.kind_name, report.mime
+                        ));
                         out.push_str(&format!("verdict  {}\n", report.verdict.as_str()));
                         out.push_str(&format!("         {}\n", report.verdict.sentence()));
                         if !report.findings.is_empty() {
                             out.push_str("\nfindings\n");
                             for f in &report.findings {
-                                out.push_str(&format!("  [{:<8}] {}\n", f.severity.as_str(), f.title));
+                                out.push_str(&format!(
+                                    "  [{:<8}] {}\n",
+                                    f.severity.as_str(),
+                                    f.title
+                                ));
                             }
                         }
                         out.push_str(&format!("\nengines  {}\n", report.engines.join(", ")));

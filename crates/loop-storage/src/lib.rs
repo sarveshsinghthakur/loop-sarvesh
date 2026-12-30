@@ -170,14 +170,12 @@ impl Store {
     }
 
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        sqlx::query(
-            "insert or replace into settings (key, value) values (?, ?)",
-        )
-        .bind(key)
-        .bind(value)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| LoopError::Storage(e.to_string()))?;
+        sqlx::query("insert or replace into settings (key, value) values (?, ?)")
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LoopError::Storage(e.to_string()))?;
         Ok(())
     }
 

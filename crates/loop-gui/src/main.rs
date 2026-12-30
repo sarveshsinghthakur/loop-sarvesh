@@ -50,14 +50,26 @@ async fn main() -> eframe::Result<()> {
                             // Save the user turn when storage is open.
                             if let (Some(store), None) = (&store, conversation_id.as_ref()) {
                                 if let Ok(id) = store
-                                    .create_conversation("Rust chat", "assistant", &model_for_worker, None)
+                                    .create_conversation(
+                                        "Rust chat",
+                                        "assistant",
+                                        &model_for_worker,
+                                        None,
+                                    )
                                     .await
                                 {
                                     conversation_id = Some(id);
                                 }
                             }
                             if let (Some(store), Some(id)) = (&store, conversation_id.as_deref()) {
-                                let _ = store.append_message(id, loop_core::Role::User, &prompt, Some(&model_for_worker)).await;
+                                let _ = store
+                                    .append_message(
+                                        id,
+                                        loop_core::Role::User,
+                                        &prompt,
+                                        Some(&model_for_worker),
+                                    )
+                                    .await;
                             }
                             let answer = chat
                                 .send(&prompt, |token| {
@@ -66,8 +78,17 @@ async fn main() -> eframe::Result<()> {
                                 .await;
                             match answer {
                                 Ok(text) => {
-                                    if let (Some(store), Some(id)) = (&store, conversation_id.as_deref()) {
-                                        let _ = store.append_message(id, loop_core::Role::Assistant, &text, Some(&model_for_worker)).await;
+                                    if let (Some(store), Some(id)) =
+                                        (&store, conversation_id.as_deref())
+                                    {
+                                        let _ = store
+                                            .append_message(
+                                                id,
+                                                loop_core::Role::Assistant,
+                                                &text,
+                                                Some(&model_for_worker),
+                                            )
+                                            .await;
                                     }
                                     let _ = update_tx.send(Update::Done);
                                 }
@@ -95,7 +116,8 @@ async fn main() -> eframe::Result<()> {
                                 }
                             }
                             conversation_id = Some(id);
-                            let _ = update_tx.send(Update::Note("resumed conversation".to_string()));
+                            let _ =
+                                update_tx.send(Update::Note("resumed conversation".to_string()));
                         }
                     }
                 }

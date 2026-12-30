@@ -319,7 +319,10 @@ mod tests {
             updates: update_rx,
         };
         assert!(app.submit(Some(&bridge)));
-        assert_eq!(command_rx.recv().unwrap(), crate::shell::Command::Prompt("hello".to_string()));
+        assert_eq!(
+            command_rx.recv().unwrap(),
+            crate::shell::Command::Prompt("hello".to_string())
+        );
         assert!(app.sending);
 
         update_tx.send(Update::Token("hi ".into())).unwrap();

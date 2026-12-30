@@ -155,7 +155,7 @@ impl App {
             let head = line.split_whitespace().next().unwrap_or(line);
             self.lines.push(Line {
                 who: "note".into(),
-                text: format!("Unknown command {head}.", ),
+                text: format!("Unknown command {head}.",),
             });
             self.input.clear();
             return true;
@@ -163,7 +163,10 @@ impl App {
         if cmd.state == commands::State::NotPorted {
             self.lines.push(Line {
                 who: "note".into(),
-                text: format!("/{} is not ported to the Rust CLI yet. It works in the Python app.", cmd.name),
+                text: format!(
+                    "/{} is not ported to the Rust CLI yet. It works in the Python app.",
+                    cmd.name
+                ),
             });
             self.input.clear();
             return true;
@@ -183,7 +186,11 @@ impl App {
                         text: format!("model  {}", self.model),
                     });
                 } else if let Some(bridge) = bridge {
-                    if bridge.commands.send(Command::SetModel(args.clone())).is_ok() {
+                    if bridge
+                        .commands
+                        .send(Command::SetModel(args.clone()))
+                        .is_ok()
+                    {
                         self.sending = true;
                         self.status = "Switching model...".to_string();
                     } else {
@@ -236,7 +243,11 @@ impl App {
                 if arg == "light" || arg == "dark" {
                     self.theme = arg;
                 } else {
-                    self.theme = if self.theme == "dark" { "light".into() } else { "dark".into() };
+                    self.theme = if self.theme == "dark" {
+                        "light".into()
+                    } else {
+                        "dark".into()
+                    };
                 }
                 self.lines.push(Line {
                     who: "note".into(),
@@ -299,7 +310,10 @@ impl App {
             "new" | "history" | "run" | "export" => {
                 self.lines.push(Line {
                     who: "note".into(),
-                    text: format!("/{} needs the terminal. Run it with `loop-rs chat`.", cmd.name),
+                    text: format!(
+                        "/{} needs the terminal. Run it with `loop-rs chat`.",
+                        cmd.name
+                    ),
                 });
             }
             other => {
