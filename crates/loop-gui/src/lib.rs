@@ -467,6 +467,50 @@ impl App {
                 self.lines
                     .push(("note".to_string(), "Opened the History tab.".to_string()));
             }
+            "provider" => {
+                self.tab = Tab::Models;
+                self.lines
+                    .push(("note".to_string(), "Opened the Models tab.".to_string()));
+            }
+            "agent" => {
+                self.tab = Tab::Agents;
+                self.lines
+                    .push(("note".to_string(), "Opened the Agents tab.".to_string()));
+            }
+            "connectors" => {
+                self.tab = Tab::Connectors;
+                self.lines
+                    .push(("note".to_string(), "Opened the Connectors tab.".to_string()));
+            }
+            "tasks" => {
+                self.tab = Tab::Tasks;
+                self.lines
+                    .push(("note".to_string(), "Opened the Tasks tab.".to_string()));
+            }
+            "workflows" => {
+                self.tab = Tab::Workflows;
+                self.lines
+                    .push(("note".to_string(), "Opened the Workflows tab.".to_string()));
+            }
+            "notifications" | "reports" => {
+                self.tab = Tab::Operator;
+                self.lines.push((
+                    "note".to_string(),
+                    "Opened the Operator tab. Full output for this command is in `loop-rs chat`."
+                        .to_string(),
+                ));
+            }
+            "theme" => {
+                self.tab = Tab::Theme;
+                self.lines
+                    .push(("note".to_string(), "Opened the Theme tab.".to_string()));
+            }
+            "plugins" => {
+                self.lines.push((
+                    "note".to_string(),
+                    "/plugins needs the terminal. Run it with `loop-rs chat`.".to_string(),
+                ));
+            }
             "scan" | "run" | "export" => {
                 self.lines.push((
                     "note".to_string(),

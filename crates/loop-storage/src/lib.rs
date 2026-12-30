@@ -344,6 +344,16 @@ impl Store {
             .collect())
     }
 
+    /// Run one write statement on a row the Rust app owns or changes (for
+    /// example marking a notification read, or enabling an agent).
+    pub async fn execute(&self, sql: &str) -> Result<u64> {
+        let out = sqlx::query(sql)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| LoopError::Storage(e.to_string()))?;
+        Ok(out.rows_affected())
+    }
+
     pub async fn counts(&self) -> Result<(i64, i64, i64)> {
         let conversations: i64 = sqlx::query_scalar("select count(*) from conversations")
             .fetch_one(&self.pool)
@@ -457,6 +467,17 @@ mod tests {
             .query_text("select * from missing_table")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn runs_a_write_statement() {
+        let store = Store::open_for_tests().await.unwrap();
+        let changed = store
+            .execute("insert into settings (key, value) values ('a', '1'), ('b', '2')")
+            .await
+            .unwrap();
+        assert_eq!(changed, 2);
+        assert!(store.execute("delete from missing_table").await.is_err());
     }
 
     #[tokio::test]

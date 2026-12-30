@@ -307,6 +307,16 @@ impl App {
                     text: "/scan needs the terminal. Run it with `loop-rs chat`.".into(),
                 });
             }
+            "provider" | "agent" | "connectors" | "tasks" | "workflows" | "reports"
+            | "notifications" | "plugins" => {
+                self.lines.push(Line {
+                    who: "note".into(),
+                    text: format!(
+                        "/{} needs the terminal. Run it with `loop-rs chat`.",
+                        cmd.name
+                    ),
+                });
+            }
             "new" | "history" | "run" | "export" => {
                 self.lines.push(Line {
                     who: "note".into(),

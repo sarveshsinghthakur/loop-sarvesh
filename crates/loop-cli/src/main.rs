@@ -722,6 +722,336 @@ async fn slash(
                 }
             }
         }
+        "provider" => {
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return Ok(Slash::Keep);
+            };
+            let providers = store.list_providers().await.unwrap_or_default();
+            let active = active_provider_id(&store).await;
+            let sub = args.trim();
+            if sub.is_empty() || sub.eq_ignore_ascii_case("list") {
+                if providers.is_empty() {
+                    println!("No AI providers configured.");
+                } else {
+                    println!("AI Providers  {}", providers.len());
+                    for p in &providers {
+                        let model = p
+                            .default_model
+                            .clone()
+                            .filter(|m| !m.is_empty())
+                            .unwrap_or_else(|| "auto".to_string());
+                        let mark = if active.as_deref() == Some(p.id.as_str()) {
+                            " *"
+                        } else {
+                            ""
+                        };
+                        let state = if p.enabled { "on" } else { "off" };
+                        let status = p.last_status.clone().unwrap_or_else(|| "unknown".into());
+                        println!(
+                            "  {state:<3} {:<12} {:<10} id {}  model {model}  status {status}{mark}",
+                            p.name,
+                            p.kind,
+                            &p.id[..p.id.len().min(8)]
+                        );
+                    }
+                }
+                println!(
+                    "\nUsage: /provider <name|id> to set the active provider (a new chat uses it)."
+                );
+            } else if sub.eq_ignore_ascii_case("test") {
+                println!(
+                    "/provider test needs the provider manager; not ported to the Rust CLI yet."
+                );
+            } else if let Some(target) = find_provider(&providers, sub) {
+                let model = target.default_model.clone().unwrap_or_default();
+                let value = serde_json::json!({
+                    "provider_id": target.id,
+                    "provider_name": target.name,
+                    "model": model,
+                })
+                .to_string();
+                match write_db().await {
+                    Some(store) => match store.set_setting("active_selection", &value).await {
+                        Ok(()) => println!(
+                            "Active provider set to `{}` ({}), model `{}`. Start a new chat to use it.",
+                            target.name,
+                            target.kind,
+                            if model.is_empty() { "auto" } else { &model }
+                        ),
+                        Err(e) => println!("error: {e}"),
+                    },
+                    None => println!("Could not open the database for writing."),
+                }
+            } else {
+                println!("Provider `{sub}` not found. Run /provider to list providers.");
+            }
+        }
+        "agent" => agent_command(&args).await,
+        "theme" => theme_command(&args).await,
+        "connectors" => {
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return Ok(Slash::Keep);
+            };
+            let rows = store
+                .query_text("select name, connector_id, status, case when enabled then 'on' else 'off' end, coalesce(last_error,'') from connector_accounts order by name")
+                .await
+                .unwrap_or_default();
+            println!("Connector accounts  {}", rows.len());
+            print_rows(&rows, &["name", "connector", "status", "on", "last error"]);
+            let mcp = store
+                .get_setting("mcp_servers")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
+                .unwrap_or_default();
+            println!("MCP servers  {}", mcp.len());
+            for s in &mcp {
+                let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let transport = s.get("transport").and_then(|v| v.as_str()).unwrap_or("");
+                let on = if s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    "on"
+                } else {
+                    "off"
+                };
+                println!("  {on:<3} {name}  {transport}");
+            }
+            println!("\nConnecting new accounts is not ported to Rust yet.");
+        }
+        "tasks" => {
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return Ok(Slash::Keep);
+            };
+            let parts: Vec<&str> = args.split_whitespace().collect();
+            match parts.first().copied().unwrap_or("list") {
+                "list" => {
+                    let scheduled = store
+                        .query_text("select substr(id,1,8), name, kind, schedule, case when paused then 'paused' when enabled then 'on' else 'off' end, coalesce(last_status,'') from schedule_tasks order by name")
+                        .await
+                        .unwrap_or_default();
+                    println!("Scheduled tasks  {}", scheduled.len());
+                    print_rows(&scheduled, &["id", "name", "kind", "when", "state", "status"]);
+                    let operator = store
+                        .query_text("select substr(id,1,8), name, status, current_step, retries, coalesce(error,'') from operator_tasks order by created_at desc limit 25")
+                        .await
+                        .unwrap_or_default();
+                    println!("Operator tasks  {}", operator.len());
+                    print_rows(&operator, &["id", "name", "status", "step", "retries", "error"]);
+                }
+                "history" => {
+                    let runs = store
+                        .query_text("select substr(task_id,1,8), status, attempt, started_at from schedule_runs order by started_at desc limit 25")
+                        .await
+                        .unwrap_or_default();
+                    println!("Schedule run history  {}", runs.len());
+                    print_rows(&runs, &["task", "status", "attempt", "started"]);
+                }
+                "report" => {
+                    let Some(id) = parts.get(1).and_then(|v| safe_id(v)) else {
+                        println!("Usage: /tasks report <task-id>");
+                        return Ok(Slash::Keep);
+                    };
+                    let rows = store
+                        .query_text(&format!(
+                            "select name, objective, status, current_step, retries, coalesce(result,''), coalesce(error,'') from operator_tasks where id like {} limit 1",
+                            sql_text(&format!("{id}%"))
+                        ))
+                        .await
+                        .unwrap_or_default();
+                    match rows.first() {
+                        Some(row) => {
+                            println!("name      {}", row.first().cloned().unwrap_or_default());
+                            println!("objective {}", row.get(1).cloned().unwrap_or_default());
+                            println!("status    {}", row.get(2).cloned().unwrap_or_default());
+                            println!("step      {}", row.get(3).cloned().unwrap_or_default());
+                            println!("retries   {}", row.get(4).cloned().unwrap_or_default());
+                            println!("result    {}", row.get(5).cloned().unwrap_or_default());
+                            println!("error     {}", row.get(6).cloned().unwrap_or_default());
+                            let events = store
+                                .query_text(&format!(
+                                    "select seq, kind, status, coalesce(message,''), created_at from operator_task_events where task_id like {} order by seq",
+                                    sql_text(&format!("{id}%"))
+                                ))
+                                .await
+                                .unwrap_or_default();
+                            println!("events    {}", events.len());
+                            print_rows(&events, &["seq", "kind", "status", "message", "time"]);
+                        }
+                        None => println!("No operator task `{id}`."),
+                    }
+                }
+                other => println!(
+                    "Unknown /tasks subcommand `{other}`. Try list, history or report <id>. Pause, resume, stop and run need the operator engine; not ported yet."
+                ),
+            }
+        }
+        "reports" => {
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return Ok(Slash::Keep);
+            };
+            let parts: Vec<&str> = args.split_whitespace().collect();
+            match parts.first().copied().unwrap_or("list") {
+                "list" => {
+                    let scans = store
+                        .query_text("select substr(id,1,8), root, status, coalesce(stats,''), created_at from scans order by created_at desc limit 20")
+                        .await
+                        .unwrap_or_default();
+                    println!("Scans  {}", scans.len());
+                    print_rows(&scans, &["id", "root", "status", "stats", "time"]);
+                    println!("\nUse /reports show <scan-id> to list its findings.");
+                }
+                "show" => {
+                    let Some(id) = parts.get(1).and_then(|v| safe_id(v)) else {
+                        println!("Usage: /reports show <scan-id>");
+                        return Ok(Slash::Keep);
+                    };
+                    let scan = store
+                        .query_text(&format!(
+                            "select id, root, status, coalesce(stats,'') from scans where id like {} order by created_at desc limit 1",
+                            sql_text(&format!("{id}%"))
+                        ))
+                        .await
+                        .unwrap_or_default();
+                    let Some(scan) = scan.first() else {
+                        println!("No scan `{id}`.");
+                        return Ok(Slash::Keep);
+                    };
+                    let full_id = scan.first().cloned().unwrap_or_default();
+                    println!("scan     {full_id}");
+                    println!("root     {}", scan.get(1).cloned().unwrap_or_default());
+                    println!("status   {}", scan.get(2).cloned().unwrap_or_default());
+                    println!("stats    {}", scan.get(3).cloned().unwrap_or_default());
+                    let findings = store
+                        .query_text(&format!(
+                            "select file_name, severity, threat_category, scanner, detection_status from findings where scan_id = {} order by severity",
+                            sql_text(&full_id)
+                        ))
+                        .await
+                        .unwrap_or_default();
+                    println!("findings {}", findings.len());
+                    print_rows(
+                        &findings,
+                        &["file", "severity", "category", "scanner", "status"],
+                    );
+                }
+                other => {
+                    println!("Unknown /reports subcommand `{other}`. Try list or show <scan-id>.")
+                }
+            }
+        }
+        "notifications" => {
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return Ok(Slash::Keep);
+            };
+            let parts: Vec<&str> = args.split_whitespace().collect();
+            match parts.first().copied().unwrap_or("list") {
+                "list" | "unread" => {
+                    let filter = if parts.first() == Some(&"unread") {
+                        "where read = 0 "
+                    } else {
+                        ""
+                    };
+                    let rows = store
+                        .query_text(&format!(
+                            "select substr(id,1,8), kind, title, level, case when read then 'read' else 'unread' end, created_at from operator_notifications {filter}order by created_at desc limit 50"
+                        ))
+                        .await
+                        .unwrap_or_default();
+                    println!("Notifications  {}", rows.len());
+                    print_rows(&rows, &["id", "kind", "title", "level", "state", "time"]);
+                }
+                "read" => {
+                    let Some(store) = write_db().await else {
+                        println!("Could not open the database for writing.");
+                        return Ok(Slash::Keep);
+                    };
+                    let sql = match parts.get(1) {
+                        Some(id) => {
+                            let Some(id) = safe_id(id) else {
+                                println!("That notification id is not valid.");
+                                return Ok(Slash::Keep);
+                            };
+                            format!(
+                                "update operator_notifications set read = 1 where id like {}",
+                                sql_text(&format!("{id}%"))
+                            )
+                        }
+                        None => {
+                            "update operator_notifications set read = 1 where read = 0".to_string()
+                        }
+                    };
+                    match store.execute(&sql).await {
+                        Ok(0) => println!("Nothing to mark read."),
+                        Ok(n) => println!("Marked {n} notification(s) read."),
+                        Err(e) => println!("error: {e}"),
+                    }
+                }
+                other => println!(
+                    "Unknown /notifications subcommand `{other}`. Try list, unread or read [id]."
+                ),
+            }
+        }
+        "workflows" => {
+            let Some(store) = read_db().await else {
+                println!("Could not open the database.");
+                return Ok(Slash::Keep);
+            };
+            let parts: Vec<&str> = args.split_whitespace().collect();
+            match parts.first().copied().unwrap_or("list") {
+                "list" => {
+                    let flows = store
+                        .query_text("select substr(id,1,8), name, case when enabled then 'on' else 'off' end, coalesce(trigger,''), coalesce(description,''), updated_at from workflows order by updated_at desc")
+                        .await
+                        .unwrap_or_default();
+                    println!("Workflows  {}", flows.len());
+                    print_rows(&flows, &["id", "name", "on", "trigger", "description", "updated"]);
+                    if flows.is_empty() {
+                        println!("Creating workflows is not ported to Rust yet.");
+                    }
+                }
+                "show" => {
+                    let Some(id) = parts.get(1).and_then(|v| safe_id(v)) else {
+                        println!("Usage: /workflows show <id>");
+                        return Ok(Slash::Keep);
+                    };
+                    let rows = store
+                        .query_text(&format!(
+                            "select id, name, coalesce(description,''), coalesce(trigger,''), coalesce(steps,''), updated_at from workflows where id like {} order by updated_at desc limit 1",
+                            sql_text(&format!("{id}%"))
+                        ))
+                        .await
+                        .unwrap_or_default();
+                    match rows.first() {
+                        Some(row) => {
+                            println!("id          {}", row.first().cloned().unwrap_or_default());
+                            println!("name        {}", row.get(1).cloned().unwrap_or_default());
+                            println!("description {}", row.get(2).cloned().unwrap_or_default());
+                            println!("trigger     {}", row.get(3).cloned().unwrap_or_default());
+                            println!("steps       {}", row.get(4).cloned().unwrap_or_default());
+                            println!("updated     {}", row.get(5).cloned().unwrap_or_default());
+                        }
+                        None => println!("No workflow `{id}`."),
+                    }
+                }
+                "runs" => {
+                    let runs = store
+                        .query_text("select substr(workflow_id,1,8), status, coalesce(trigger,''), started_at from workflow_runs order by started_at desc limit 25")
+                        .await
+                        .unwrap_or_default();
+                    println!("Workflow runs  {}", runs.len());
+                    print_rows(&runs, &["workflow", "status", "trigger", "started"]);
+                }
+                other => println!(
+                    "Unknown /workflows subcommand `{other}`. Try list, show <id> or runs. Running a workflow is not ported to Rust yet."
+                ),
+            }
+        }
+        "plugins" => plugins_command(&args),
         "doctor" => {
             let paths = LoopPaths::discover();
             println!("loop-rs {}", env!("CARGO_PKG_VERSION"));
@@ -801,6 +1131,497 @@ async fn slash(
         other => println!("/{other} has no handler in the Rust CLI yet."),
     }
     Ok(Slash::Keep)
+}
+
+/// Quote a value for a raw SQL string literal.
+fn sql_text(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Accept only short id text: letters, digits, dash and underscore.
+fn safe_id(value: &str) -> Option<&str> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 64 {
+        return None;
+    }
+    if value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+async fn read_db() -> Option<Store> {
+    let paths = LoopPaths::discover();
+    Store::open(&paths.database()).await.ok()
+}
+
+async fn write_db() -> Option<Store> {
+    let paths = LoopPaths::discover();
+    Store::open_rw(&paths.database()).await.ok()
+}
+
+fn print_rows(rows: &[Vec<String>], columns: &[&str]) {
+    if rows.is_empty() {
+        println!("  (none)");
+        return;
+    }
+    println!("  {}", columns.join(" | "));
+    for row in rows {
+        let cells: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, _)| row.get(i).cloned().unwrap_or_default())
+            .collect();
+        println!("  {}", cells.join(" | "));
+    }
+}
+
+fn find_provider<'a>(
+    providers: &'a [loop_core::Provider],
+    reference: &str,
+) -> Option<&'a loop_core::Provider> {
+    let needle = reference.trim().to_ascii_lowercase();
+    providers
+        .iter()
+        .find(|p| p.id == reference.trim())
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|p| p.name.to_ascii_lowercase() == needle)
+        })
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|p| p.kind.to_ascii_lowercase() == needle)
+        })
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|p| p.id.starts_with(reference.trim()))
+        })
+}
+
+async fn active_provider_id(store: &Store) -> Option<String> {
+    let raw = store.get_setting("active_selection").await.ok().flatten()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+async fn agent_command(args: &str) {
+    let Some(store) = read_db().await else {
+        println!("Could not open the database.");
+        return;
+    };
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    match parts.first().copied().unwrap_or("list") {
+        "list" => {
+            let rows = store
+                .query_text("select id, name, case when enabled then 'on' else 'off' end, case when builtin then 'builtin' else 'custom' end, coalesce(description,'') from agent_profiles order by name")
+                .await
+                .unwrap_or_default();
+            println!("Agents  {}", rows.len());
+            print_rows(&rows, &["id", "name", "on", "kind", "description"]);
+            println!("\nUsage: /agent show <id> · /agent enable|disable <id> · /agent create <name>");
+        }
+        "show" => {
+            let Some(id) = parts.get(1).and_then(|v| safe_id(v)) else {
+                println!("Usage: /agent show <id>");
+                return;
+            };
+            let rows = store
+                .query_text(&format!(
+                    "select id, name, case when enabled then 'on' else 'off' end, coalesce(model,''), coalesce(description,''), coalesce(instructions,''), coalesce(tools,''), coalesce(permissions,'') from agent_profiles where id = {}",
+                    sql_text(id)
+                ))
+                .await
+                .unwrap_or_default();
+            match rows.first() {
+                Some(row) => {
+                    println!("id           {}", row.first().cloned().unwrap_or_default());
+                    println!("name         {}", row.get(1).cloned().unwrap_or_default());
+                    println!("enabled      {}", row.get(2).cloned().unwrap_or_default());
+                    println!("model        {}", row.get(3).cloned().unwrap_or_default());
+                    println!("description  {}", row.get(4).cloned().unwrap_or_default());
+                    println!("instructions {}", row.get(5).cloned().unwrap_or_default());
+                    println!("tools        {}", row.get(6).cloned().unwrap_or_default());
+                    println!("permissions  {}", row.get(7).cloned().unwrap_or_default());
+                }
+                None => println!("No agent `{id}`."),
+            }
+        }
+        "enable" | "disable" => {
+            let Some(id) = parts.get(1).and_then(|v| safe_id(v)) else {
+                println!("Usage: /agent {sub} <id>", sub = parts[0]);
+                return;
+            };
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let on = if parts[0] == "enable" { 1 } else { 0 };
+            match store
+                .execute(&format!(
+                    "update agent_profiles set enabled = {on} where id = {}",
+                    sql_text(id)
+                ))
+                .await
+            {
+                Ok(0) => println!("No agent `{id}`."),
+                Ok(_) => println!(
+                    "`{id}` is now {}.",
+                    if on == 1 { "enabled" } else { "disabled" }
+                ),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "create" => {
+            let name = args.trim_start_matches("create").trim();
+            if name.is_empty() {
+                println!("Usage: /agent create <name>");
+                return;
+            }
+            let slug: String = name
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let slug = slug.trim_matches('-').to_string();
+            let Some(id) = safe_id(&slug) else {
+                println!("That name gives no usable agent id. Use letters and digits.");
+                return;
+            };
+            let existing = store
+                .query_text(&format!(
+                    "select id from agent_profiles where id = {}",
+                    sql_text(id)
+                ))
+                .await
+                .unwrap_or_default();
+            if !existing.is_empty() {
+                println!("Agent `{id}` already exists.");
+                return;
+            }
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let instructions = format!("You are {name}.");
+            match store
+                .execute(&format!(
+                    "insert into agent_profiles (id, name, description, instructions, tools, permissions, model, enabled, builtin, created_at) values ({}, {}, 'Custom agent', {}, '[]', '[]', '', 1, 0, datetime('now'))",
+                    sql_text(id),
+                    sql_text(name),
+                    sql_text(&instructions)
+                ))
+                .await
+            {
+                Ok(_) => println!("Created agent `{id}`."),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        other => println!(
+            "Unknown /agent subcommand `{other}`. Try list, show <id>, enable <id>, disable <id> or create <name>."
+        ),
+    }
+}
+
+async fn theme_command(args: &str) {
+    const PRESETS: &[(&str, &str)] = &[
+        ("dark", "Dark"),
+        ("light", "Light"),
+        ("midnight", "Midnight"),
+        ("dracula", "Dracula"),
+        ("nord", "Nord"),
+        ("monokai", "Monokai"),
+        ("cyberpunk", "Cyberpunk"),
+        ("matrix", "Matrix"),
+        ("minimal", "Minimal"),
+        ("amoled", "AMOLED"),
+    ];
+    let store = read_db().await;
+    let active = match &store {
+        Some(store) => store
+            .get_setting("active_theme")
+            .await
+            .ok()
+            .flatten()
+            .map(|raw| {
+                serde_json::from_str::<String>(&raw)
+                    .unwrap_or_else(|_| raw.trim_matches('"').to_string())
+            })
+            .unwrap_or_else(|| "dark".to_string()),
+        None => "unknown".to_string(),
+    };
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    match parts.first().copied() {
+        None | Some("list") => {
+            println!("active theme  {active}");
+            for (id, label) in PRESETS {
+                let mark = if *id == active { "*" } else { " " };
+                println!("  {mark} {id:<10} {label}");
+            }
+            println!("\nUse /theme set <id> to change it.");
+        }
+        Some("set") => {
+            let Some(id) = parts.get(1).copied() else {
+                println!("Usage: /theme set <id>");
+                return;
+            };
+            if !PRESETS.iter().any(|(name, _)| *name == id) {
+                println!("Unknown theme `{id}`. Run /theme list.");
+                return;
+            }
+            let Some(store) = write_db().await else {
+                println!("Could not open the database for writing.");
+                return;
+            };
+            let value = serde_json::Value::String(id.to_string()).to_string();
+            match store.set_setting("active_theme", &value).await {
+                Ok(()) => println!("Theme set to `{id}`."),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        Some("show") => {
+            let Some(id) = parts.get(1).copied() else {
+                println!("Usage: /theme show <id>");
+                return;
+            };
+            if let Some((id, label)) = PRESETS.iter().find(|(name, _)| *name == id) {
+                println!("{id}  {label}  built-in");
+            } else {
+                let custom = match &store {
+                    Some(store) => store
+                        .get_setting("custom_themes")
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let found = custom
+                    .iter()
+                    .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id));
+                match found {
+                    Some(theme) => println!(
+                        "{}",
+                        serde_json::to_string_pretty(theme).unwrap_or_default()
+                    ),
+                    None => println!("No theme `{id}`."),
+                }
+            }
+        }
+        Some(other) => {
+            println!("Unknown /theme subcommand `{other}`. Try list, set <id> or show <id>.")
+        }
+    }
+}
+
+const PLUGIN_PERMISSIONS: &[&str] = &[
+    "filesystem.read",
+    "filesystem.write",
+    "shell.exec",
+    "scanner.read",
+    "scanner.run",
+    "provider.read",
+    "connector.read",
+    "connector.write",
+    "memory.read",
+    "memory.write",
+    "email.send",
+    "schedule.write",
+    "image.generate",
+    "workflow.run",
+    "voice.use",
+];
+
+fn valid_ident(part: &str) -> bool {
+    let mut chars = part.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Check one `plugin.json` manifest without running any plugin code.
+fn check_plugin_file(path: &Path) -> std::result::Result<String, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let data: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let obj = data
+        .as_object()
+        .ok_or("plugin manifest must be a JSON object")?;
+    let allowed = [
+        "id",
+        "name",
+        "version",
+        "description",
+        "author",
+        "entry",
+        "permissions",
+        "tools",
+        "enabled",
+    ];
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unknown field `{key}`"));
+        }
+    }
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let id_ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            .unwrap_or(false)
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !id_ok {
+        return Err(format!("invalid plugin id `{id}`"));
+    }
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err("plugin name must be 1 to 120 characters".to_string());
+    }
+    let version = obj
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err(format!(
+            "invalid plugin version `{version}` (expected a version like 1.0.0)"
+        ));
+    }
+    let entry = obj
+        .get("entry")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let entry_ok = match entry.split_once(':') {
+        Some((module, func)) => {
+            !module.is_empty()
+                && module.split('.').all(valid_ident)
+                && !func.contains(':')
+                && valid_ident(func)
+        }
+        None => false,
+    };
+    if !entry_ok {
+        return Err(format!(
+            "invalid plugin entry `{entry}` (expected `module.path:register_fn`)"
+        ));
+    }
+    let mut perms: Vec<&str> = Vec::new();
+    if let Some(list) = obj.get("permissions") {
+        let list = list
+            .as_array()
+            .ok_or("plugin permissions must be a list of strings")?;
+        for item in list {
+            let perm = item
+                .as_str()
+                .ok_or("plugin permissions must be a list of strings")?;
+            if !PLUGIN_PERMISSIONS.contains(&perm) {
+                return Err(format!("unknown or disallowed permission `{perm}`"));
+            }
+            if !perms.contains(&perm) {
+                perms.push(perm);
+            }
+        }
+    }
+    let tools: Vec<&str> = match obj.get("tools") {
+        Some(list) => list
+            .as_array()
+            .ok_or("plugin tools must be a list of tool names")?
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "plugin tools must be non-empty names".to_string())
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+    Ok(format!(
+        "{id} v{version}  {name}  entry {entry}  permissions [{}]  tools [{}]",
+        perms.join(", "),
+        tools.join(", ")
+    ))
+}
+
+fn plugins_command(args: &str) {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    match parts.first().copied().unwrap_or("list") {
+        "list" => {
+            let dir = PathBuf::from(LoopPaths::discover().display_root()).join("plugins");
+            if !dir.is_dir() {
+                println!("No plugins folder yet: {}", dir.display());
+                return;
+            }
+            let mut found = 0usize;
+            let mut entries: Vec<_> = std::fs::read_dir(&dir)
+                .map(|r| r.filter_map(|e| e.ok()).collect())
+                .unwrap_or_default();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let child = entry.path();
+                if !child.is_dir() {
+                    continue;
+                }
+                let manifest = child.join("plugin.json");
+                if !manifest.is_file() {
+                    continue;
+                }
+                found += 1;
+                match check_plugin_file(&manifest) {
+                    Ok(line) => println!("ok     {line}"),
+                    Err(e) => println!("failed {}: {e}", child.display()),
+                }
+            }
+            if found == 0 {
+                println!("No plugin manifests under {}.", dir.display());
+            }
+            println!("\nListing checks manifests only; no plugin code runs. Use /plugins validate <path> for one file.");
+        }
+        "validate" => {
+            let Some(raw) = parts.get(1) else {
+                println!("Usage: /plugins validate <path/to/plugin.json>");
+                return;
+            };
+            let path = Path::new(raw);
+            match check_plugin_file(path) {
+                Ok(line) => println!("ok     {line}"),
+                Err(e) => println!("failed {e}"),
+            }
+        }
+        other => println!("Unknown /plugins subcommand `{other}`. Try list or validate <path>."),
+    }
 }
 
 fn print_help() {

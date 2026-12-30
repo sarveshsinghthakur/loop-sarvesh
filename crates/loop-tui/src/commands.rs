@@ -112,14 +112,14 @@ pub const COMMANDS: &[Command] = &[
         &["save"],
     ),
     ready("exit", "", "Quit LOOP", "Session", &["quit", "q"]),
-    later(
+    ready(
         "provider",
         "[add|test]",
         "Manage AI providers",
         "AI",
         &["providers"],
     ),
-    later(
+    ready(
         "agent",
         "[name]",
         "Switch the active agent",
@@ -129,7 +129,7 @@ pub const COMMANDS: &[Command] = &[
     ready("loop", "", "Toggle the work loop", "AI", &[]),
     later("team", "<objective>", "Run a team of agents", "AI", &[]),
     later("schedule", "<request>", "Schedule a task", "Actions", &[]),
-    later("tasks", "[list]", "List scheduled tasks", "Actions", &[]),
+    ready("tasks", "[list]", "List scheduled tasks", "Actions", &[]),
     later("voice", "[status]", "Voice control", "Actions", &[]),
     later("stt", "<file>", "Transcribe an audio file", "Actions", &[]),
     later("mic", "[seconds]", "Record and transcribe", "Actions", &[]),
@@ -138,7 +138,7 @@ pub const COMMANDS: &[Command] = &[
     later("image", "<prompt>", "Generate an image", "Actions", &[]),
     later("code", "analyze", "Coding agent", "Actions", &[]),
     later("workflow", "[list]", "Run a workflow", "Actions", &[]),
-    later("workflows", "[list]", "Workflow library", "Actions", &[]),
+    ready("workflows", "[list]", "Workflow library", "Actions", &[]),
     later("record", "[start]", "Record a workflow", "Actions", &[]),
     later("macro", "[list]", "Run a saved macro", "Actions", &[]),
     later(
@@ -148,8 +148,8 @@ pub const COMMANDS: &[Command] = &[
         "Actions",
         &[],
     ),
-    later("reports", "[list]", "View reports", "Actions", &[]),
-    later(
+    ready("reports", "[list]", "View reports", "Actions", &[]),
+    ready(
         "notifications",
         "[list]",
         "Notification centre",
@@ -157,7 +157,7 @@ pub const COMMANDS: &[Command] = &[
         &[],
     ),
     ready("permissions", "", "Show permissions", "Settings", &[]),
-    later(
+    ready(
         "connectors",
         "",
         "Manage connectors",
@@ -165,7 +165,7 @@ pub const COMMANDS: &[Command] = &[
         &["connector"],
     ),
     later("mcp", "[add]", "Manage MCP servers", "Integrations", &[]),
-    later("plugins", "[list]", "Plugin manifests", "Integrations", &[]),
+    ready("plugins", "[list]", "Plugin manifests", "Integrations", &[]),
     ready("attach", "[path]", "Attach a file", "Workspace", &[]),
     ready(
         "retry",
@@ -312,6 +312,7 @@ mod tests {
     #[test]
     fn a_not_ported_command_says_so() {
         assert_eq!(find("voice").unwrap().state, State::NotPorted);
+        assert_eq!(find("connectors").unwrap().state, State::Ready);
         assert_eq!(find("scan").unwrap().state, State::Ready);
         assert_eq!(find("scan").unwrap().signature(), "/scan <path>");
     }
