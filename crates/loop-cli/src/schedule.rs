@@ -544,7 +544,7 @@ pub fn compute_next(
 }
 
 /// Timestamp text for a database column (`YYYY-MM-DD HH:MM:SS.ffffff`, UTC).
-fn db_time(time: DateTime<Utc>) -> String {
+pub(crate) fn db_time(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
 }
 
@@ -1010,7 +1010,7 @@ fn collect_files(
 }
 
 /// Run a `scan` task: scan every file under params.path and save the rows.
-async fn run_scan(
+pub(crate) async fn run_scan(
     store: &loop_storage::Store,
     params: &serde_json::Value,
 ) -> Result<String, String> {
@@ -1156,6 +1156,20 @@ async fn run_task(
             Ok(text) => text,
             Err(e) => return format!("run failed: {e}"),
         },
+        "workflow" => {
+            let Some(workflow_id) = params.get("workflow_id").and_then(|v| v.as_str()) else {
+                return "run failed: workflow task needs params.workflow_id".to_string();
+            };
+            let db_path = loop_core::LoopPaths::discover().database();
+            match crate::workflow::run_by_id(store, &db_path, workflow_id, "schedule", true).await {
+                Ok(run) => {
+                    let run_id = run.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let status = run.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    format!("Workflow run {run_id}: {status}")
+                }
+                Err(e) => return format!("run failed: {e}"),
+            }
+        }
         other => {
             return format!(
                 "run failed: scheduled task kind `{other}` needs the Python scheduler engine; not ported to Rust yet. Nothing was run."

@@ -383,6 +383,11 @@ impl Store {
             "create table messages (id varchar(32) primary key, conversation_id varchar(32), role varchar(20), content text, model varchar(200), agent varchar(60), tool_calls json, attachments json, created_at datetime)",
             "create table providers (id varchar(32) primary key, name varchar(120), kind varchar(40), base_url varchar(500), api_format varchar(40), auth_method varchar(40), auth_header varchar(120), default_model varchar(200), fallback_model varchar(200), headers json, timeout_s integer, temperature real, max_tokens integer, is_local boolean, enabled boolean, last_status varchar(40))",
             "create table settings (key varchar(120) primary key, value json)",
+            "create table workflows (id varchar(32) primary key, name varchar(300), description text, trigger json, steps json, enabled boolean, created_at datetime, updated_at datetime)",
+            "create table workflow_runs (id varchar(32) primary key, workflow_id varchar(32), status varchar(30), trigger varchar(40), log json, output json, error text, started_at datetime, finished_at datetime)",
+            "create table operator_notifications (id varchar(32) primary key, kind varchar(40), title varchar(300), body text, level varchar(20), source varchar(80), read boolean, created_at datetime)",
+            "create table schedule_tasks (id varchar(32) primary key, name varchar(300), kind varchar(40), prompt text, schedule json, params json, timezone varchar(80), enabled boolean, paused boolean, requires_approval boolean, approved boolean, retries integer, retry_delay_s integer, retry_count integer, next_run datetime, last_run datetime, last_status varchar(40), last_error text, created_at datetime, updated_at datetime)",
+            "create table agent_profiles (id varchar(64) primary key, name varchar(200), instructions text, model varchar(200), enabled boolean)",
         ] {
             sqlx::query(sql)
                 .execute(&pool)

@@ -227,7 +227,8 @@ provider's `/models` endpoint with its vault key; it saves `last_status`,
 `last_error` and `last_checked`), `/agent`, `/connectors`, `/tasks` (list,
 history, report, `pause|resume|stop <id>` on operator tasks, and
 `pause|resume|delete|run <id>` on scheduled tasks), `/reports`,
-`/notifications`, `/workflows`, `/workflow`, `/plugins`, `/mcp` (list, add,
+`/notifications`, `/workflows` (library, show, run, runs),
+`/workflow` (list, create, delete, show, run, runs, resume), `/plugins`, `/mcp` (list, add,
 remove, enable, disable, test, tools), `/code` (analyze, plan, preview, apply, run, git), `/theme` (list, set, show), `/voice`
 (status, on, off, voices, say, test), `/image` (config, history, and `<prompt> [--ratio W:H]` through Gemini/Imagen, OpenAI or Stability with the vault key `image:<provider>`), `/record` (start, pause, resume,
 stop, add, save, list, show, script, instruction), `/macro` (list, show,
@@ -271,19 +272,34 @@ variables removed, a 120 s limit, and a `coding.run` audit row. Unsafe paths
 `/code git <root>` runs `git status --short --branch`. The plan call is not
 tested against a live provider in the migration checks.
 
+`/workflow create <json>` validates the steps, saves the workflow and, for a
+schedule trigger, creates or updates the matching `schedule_tasks` row.
+`/workflow run <id> [--approve]` and `/workflow resume <run>` run the steps in
+order and save the log, status, context and `next_index` in `workflow_runs`.
+Supported steps: `agent` (through `loop-agent` and the active provider),
+`scan` (the Rust security scan), `condition`, `approval`, `output`, `notify`
+(an `operator_notifications` row) and `wait`. A run that stops at an approval
+step gets status `awaiting_approval`, and `/workflow resume <run>` continues
+from the next step. `connector`, `browser`, `desktop` and `file_review` steps
+fail with a clear message because their Python runtimes are not ported. The
+agent step call is not tested against a live provider in the migration
+checks.
+
 Parts that still say "not ported" in the Rust CLI:
 - `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition` and
   `loop` steps. `browser` and `open` steps need computer use. A macro with
   those steps fails with that message and marks its task FAILED.
-- `/record save` writes a workflow row. `/record replay` and running a saved
-  workflow need the browser engine.
+- `/record save` writes a workflow row. `/record replay` needs the browser
+  engine and is not ported. A saved recording runs with `/workflow run` as far
+  as its `browser` step, which reports that it is not ported.
 - `/schedule` parses requests with the same rules as `nl.py` and computes the
   next run time in the named timezone. `/schedule run` runs `reminder` tasks,
   `report` tasks (a summary of the saved scan, finding, quarantine and
-  remediation rows) and `scan` tasks (the Rust security checks on every file
-  under `params.path`, saved as a new scan row with `loop-rust` findings);
-  `workflow` and `agent` tasks fail with a clear message and nothing runs. The background scheduler loop is not ported: a
-  saved task runs only when `/schedule run` or the Python app runs it.
+  remediation rows), `scan` tasks (the Rust security checks on every file
+  under `params.path`, saved as a new scan row with `loop-rust` findings) and
+  `workflow` tasks (through `/workflow run` with approval); `agent` tasks fail
+  with a clear message and nothing runs. The background scheduler loop is not
+  ported: a saved task runs only when `/schedule run` or the Python app runs it.
 - `/computer` reads and writes the shared `computer_permissions` setting,
   the saved profiles in `operator_profiles` and the shared `operator_context`
   setting. It lists visible windows, opens an approved URL or allowlisted app,
@@ -407,7 +423,7 @@ quarantine folder is refused.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
 3. Port the subcommands that still say "not ported", as their backends
-   arrive (workflows run, record replay).
+   arrive (record replay, browser workflow steps).
 4. Add Loop-Dive as a small always-on-top window.
 
 The Python backend stays the running product until the Rust CLI and GUI pass

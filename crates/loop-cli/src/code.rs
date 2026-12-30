@@ -429,11 +429,12 @@ async fn resolve_selection(store: &Store) -> Option<(loop_storage::ProviderRow, 
     Some((row, model))
 }
 
-async fn chat_plan(
+/// Build a client for the active provider with its vault key and a model.
+pub(crate) async fn provider_client(
     db_path: &Path,
     store: &Store,
-    context: &Value,
-) -> Result<(Value, String), String> {
+    model_override: Option<&str>,
+) -> Result<(loop_providers::Client, String), String> {
     let Some((row, selected_model)) = resolve_selection(store).await else {
         return Err("No AI provider configured. Add one under Settings → AI Models.".to_string());
     };
@@ -447,28 +448,35 @@ async fn chat_plan(
         .and_then(|v| v.get(&format!("provider:{}", row.id)))
         .unwrap_or_default();
     let key_opt = (!key.trim().is_empty()).then_some(key.as_str());
-    let model_opt = (!selected_model.trim().is_empty()).then_some(selected_model.as_str());
+    let requested = model_override
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or(selected_model);
+    let model_opt = (!requested.trim().is_empty()).then_some(requested.as_str());
     let client = build_client(db_path, Some(&row.id), None, "openai", key_opt, model_opt)
         .await
         .map_err(|e| e.to_string())?;
     let mut model = client.config().model_or(model_opt);
     if model.trim().is_empty() {
-        let models = client
-            .list_models()
-            .await
-            .map_err(|_| format!(
+        let missing = || {
+            format!(
                 "No model selected for provider {}. Set a default model under Settings → AI Models.",
                 row.name
-            ))?;
-        model = models
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!(
-                "No model selected for provider {}. Set a default model under Settings → AI Models.",
-                row.name
-            ))?;
+            )
+        };
+        let models = client.list_models().await.map_err(|_| missing())?;
+        model = models.into_iter().next().ok_or_else(missing)?;
     }
+    Ok((client, model))
+}
 
+async fn chat_plan(
+    db_path: &Path,
+    store: &Store,
+    context: &Value,
+) -> Result<(Value, String), String> {
+    let (client, model) = provider_client(db_path, store, None).await?;
     let mut messages = vec![
         ChatMessage::system(PLAN_SYSTEM),
         ChatMessage::user(serde_json::to_string_pretty(context).unwrap_or_default()),

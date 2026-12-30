@@ -32,6 +32,7 @@ mod schedule;
 mod team;
 mod vault;
 mod voice;
+mod workflow;
 
 #[derive(Parser, Debug)]
 #[command(name = "loop-rs", version, about = "LOOP — native Rust CLI")]
@@ -1062,59 +1063,7 @@ async fn slash(
             }
         }
         "workflows" | "workflow" => {
-            let Some(store) = read_db().await else {
-                println!("Could not open the database.");
-                return Ok(Slash::Keep);
-            };
-            let parts: Vec<&str> = args.split_whitespace().collect();
-            match parts.first().copied().unwrap_or("list") {
-                "list" => {
-                    let flows = store
-                        .query_text("select substr(id,1,8), name, case when enabled then 'on' else 'off' end, coalesce(trigger,''), coalesce(description,''), updated_at from workflows order by updated_at desc")
-                        .await
-                        .unwrap_or_default();
-                    println!("Workflows  {}", flows.len());
-                    print_rows(&flows, &["id", "name", "on", "trigger", "description", "updated"]);
-                    if flows.is_empty() {
-                        println!("Creating workflows is not ported to Rust yet.");
-                    }
-                }
-                "show" => {
-                    let Some(id) = parts.get(1).and_then(|v| safe_id(v)) else {
-                        println!("Usage: /workflows show <id>");
-                        return Ok(Slash::Keep);
-                    };
-                    let rows = store
-                        .query_text(&format!(
-                            "select id, name, coalesce(description,''), coalesce(trigger,''), coalesce(steps,''), updated_at from workflows where id like {} order by updated_at desc limit 1",
-                            sql_text(&format!("{id}%"))
-                        ))
-                        .await
-                        .unwrap_or_default();
-                    match rows.first() {
-                        Some(row) => {
-                            println!("id          {}", row.first().cloned().unwrap_or_default());
-                            println!("name        {}", row.get(1).cloned().unwrap_or_default());
-                            println!("description {}", row.get(2).cloned().unwrap_or_default());
-                            println!("trigger     {}", row.get(3).cloned().unwrap_or_default());
-                            println!("steps       {}", row.get(4).cloned().unwrap_or_default());
-                            println!("updated     {}", row.get(5).cloned().unwrap_or_default());
-                        }
-                        None => println!("No workflow `{id}`."),
-                    }
-                }
-                "runs" => {
-                    let runs = store
-                        .query_text("select substr(workflow_id,1,8), status, coalesce(trigger,''), started_at from workflow_runs order by started_at desc limit 25")
-                        .await
-                        .unwrap_or_default();
-                    println!("Workflow runs  {}", runs.len());
-                    print_rows(&runs, &["workflow", "status", "trigger", "started"]);
-                }
-                other => println!(
-                    "Unknown /workflows subcommand `{other}`. Try list, show <id> or runs. Running a workflow is not ported to Rust yet."
-                ),
-            }
+            workflow::workflow_command(&args, command.name == "workflows").await;
         }
         "plugins" => plugins_command(&args),
         "mcp" => mcp_command(&args).await,
@@ -3636,9 +3585,10 @@ async fn record_command(args: &str) {
                     );
                     let _ = store.execute(&update).await;
                     println!(
-                        "Saved workflow `{}` ({name}) with {} step(s). Running it needs the browser engine; not ported to the Rust CLI yet.",
+                        "Saved workflow `{}` ({name}) with {} step(s). Run it with `/workflow run {} --approve`.",
                         &workflow_id[..8],
-                        steps.as_array().map(Vec::len).unwrap_or(0)
+                        steps.as_array().map(Vec::len).unwrap_or(0),
+                        &workflow_id[..8],
                     );
                 }
             }
