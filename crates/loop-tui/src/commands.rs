@@ -137,9 +137,9 @@ pub const COMMANDS: &[Command] = &[
     ),
     ready("tasks", "[list]", "List scheduled tasks", "Actions", &[]),
     ready("voice", "[status]", "Voice control", "Actions", &[]),
-    later("stt", "<file>", "Transcribe an audio file", "Actions", &[]),
+    ready("stt", "<file>", "Transcribe an audio file", "Actions", &[]),
     later("mic", "[seconds]", "Record and transcribe", "Actions", &[]),
-    later("call", "<number>", "Start a phone call", "Actions", &[]),
+    ready("call", "<number>", "Start a phone call", "Actions", &[]),
     ready("computer", "[status]", "Local computer use", "Actions", &[]),
     ready("image", "<prompt>", "Generate an image", "Actions", &[]),
     ready("code", "analyze", "Coding agent", "Actions", &[]),
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_not_ported_command_says_so() {
-        assert_eq!(find("call").unwrap().state, State::NotPorted);
+        assert_eq!(find("mic").unwrap().state, State::NotPorted);
         assert_eq!(find("connectors").unwrap().state, State::Ready);
         assert_eq!(find("scan").unwrap().state, State::Ready);
         assert_eq!(find("scan").unwrap().signature(), "/scan <path>");

@@ -26,6 +26,8 @@ use tracing_subscriber::EnvFilter;
 mod computer;
 mod plan;
 mod schedule;
+mod vault;
+mod voice;
 
 #[derive(Parser, Debug)]
 #[command(name = "loop-rs", version, about = "LOOP — native Rust CLI")]
@@ -1078,6 +1080,59 @@ async fn slash(
         "plugins" => plugins_command(&args),
         "mcp" => mcp_command(&args).await,
         "voice" => voice_command(&args).await,
+        "stt" => {
+            let path = args.trim().trim_matches('"').trim_matches('\'').trim();
+            if path.is_empty() {
+                println!("Usage: /stt <audio-file>");
+            } else {
+                let paths = LoopPaths::discover();
+                match voice::transcribe_file(&paths, std::path::Path::new(path)).await {
+                    Ok(text) => {
+                        if text.is_empty() {
+                            println!("(no speech detected)");
+                        } else {
+                            println!("{text}");
+                        }
+                    }
+                    Err(e) => println!("error: {e}"),
+                }
+            }
+        }
+        "call" => {
+            let raw = args.trim();
+            if raw.is_empty() {
+                println!("Usage: /call <number> [:: first message] --yes");
+                return Ok(Slash::Keep);
+            }
+            let approved = raw.split_whitespace().any(|t| t == "--yes");
+            let clean = raw.replace("--yes", " ");
+            let trimmed = clean.trim();
+            let (number, message) = match trimmed.split_once("::") {
+                Some((left, right)) => (left.trim(), right.trim()),
+                None => (trimmed, ""),
+            };
+            if number.is_empty() {
+                println!("Usage: /call <number> [:: first message] --yes");
+                return Ok(Slash::Keep);
+            }
+            if !approved {
+                println!(
+                    "Approval needed. An outbound call leaves your phone line.\nRun /call {}{} --yes to place it.",
+                    number,
+                    if message.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" :: {message}")
+                    }
+                );
+                return Ok(Slash::Keep);
+            }
+            let paths = LoopPaths::discover();
+            match voice::outbound_call(&paths, number, message).await {
+                Ok(_) => println!("Call started to `{number}`. Check the ElevenLabs dashboard for the live conversation."),
+                Err(e) => println!("error: {e}"),
+            }
+        }
         "image" => image_command(&args).await,
         "macro" => macro_command(&args).await,
         "record" => record_command(&args).await,
