@@ -512,7 +512,7 @@ impl App {
                 ));
             }
             "scan" | "run" | "export" | "mcp" | "code" | "voice" | "image" | "macro" | "record"
-            | "schedule" | "computer" => {
+            | "schedule" | "computer" | "plan" => {
                 self.lines.push((
                     "note".to_string(),
                     format!(

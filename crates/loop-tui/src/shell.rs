@@ -309,7 +309,7 @@ impl App {
             }
             "provider" | "agent" | "connectors" | "tasks" | "workflows" | "workflow"
             | "reports" | "notifications" | "plugins" | "mcp" | "code" | "voice" | "image"
-            | "macro" | "record" | "schedule" | "computer" => {
+            | "macro" | "record" | "schedule" | "computer" | "plan" => {
                 self.lines.push(Line {
                     who: "note".into(),
                     text: format!(

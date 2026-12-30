@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
 mod computer;
+mod plan;
 mod schedule;
 
 #[derive(Parser, Debug)]
@@ -1082,6 +1083,7 @@ async fn slash(
         "record" => record_command(&args).await,
         "schedule" => schedule::schedule_command(&args).await,
         "computer" => computer::computer_command(&args).await,
+        "plan" => plan::plan_command(&args).await,
         "code" => code_command(&args),
         "doctor" => {
             let paths = LoopPaths::discover();
