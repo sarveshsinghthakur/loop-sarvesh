@@ -297,9 +297,12 @@ Parts that still say "not ported" in the Rust CLI:
   `report` tasks (a summary of the saved scan, finding, quarantine and
   remediation rows), `scan` tasks (the Rust security checks on every file
   under `params.path`, saved as a new scan row with `loop-rust` findings) and
-  `workflow` tasks (through `/workflow run` with approval); `agent` tasks fail
-  with a clear message and nothing runs. The background scheduler loop is not
-  ported: a saved task runs only when `/schedule run` or the Python app runs it.
+  `workflow` tasks (through `/workflow run` with approval) and `agent` tasks
+  (through `loop-agent` on the named agent profile and the active provider,
+  with the turn saved as a conversation). The agent task call is not tested
+  against a live provider in the migration checks. The background scheduler
+  loop is not ported: a saved task runs only when `/schedule run` or the Python
+  app runs it.
 - `/computer` reads and writes the shared `computer_permissions` setting,
   the saved profiles in `operator_profiles` and the shared `operator_context`
   setting. It lists visible windows, opens an approved URL or allowlisted app,

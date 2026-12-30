@@ -4,8 +4,8 @@
 //! `compute_next`) and the list / parse / pause / resume / delete parts of
 //! `backend/scheduling/service.py`. The background scheduler loop is not
 //! ported: tasks saved here run only when the Python app or `/schedule run`
-//! runs them. `/schedule run` executes `reminder`, `report` and `scan` tasks;
-//! other kinds say that they are not ported.
+//! runs them. `/schedule run` executes `reminder`, `report`, `scan`, `workflow`
+//! and `agent` tasks; other kinds say that they are not ported.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -1118,8 +1118,68 @@ pub(crate) async fn run_scan(
     Ok(format!("Scan {scan_id} finished: {stats}"))
 }
 
-/// Run one task now. `reminder`, `report` and `scan` run in Rust. Other kinds
-/// say so and leave the saved task unchanged.
+/// Run one scheduled agent task on the named agent profile through
+/// `loop-agent` and the active provider, and save the turn as a conversation.
+async fn run_agent_task(
+    store: &loop_storage::Store,
+    params: &serde_json::Value,
+    prompt: &str,
+) -> Result<String, String> {
+    let agent = params
+        .get("agent")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("scheduling");
+    let rows = store
+        .query_text(&format!(
+            "select coalesce(instructions,''), coalesce(model,'') from agent_profiles where id = {}",
+            sql_text(agent)
+        ))
+        .await
+        .unwrap_or_default();
+    let (instructions, model) = match rows.first() {
+        Some(row) => (
+            row.first().cloned().unwrap_or_default(),
+            row.get(1).cloned().unwrap_or_default(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let model = model.trim().to_string();
+    let model_opt = (!model.is_empty()).then_some(model.as_str());
+    let db_path = loop_core::LoopPaths::discover().database();
+    let (client, chosen) = crate::code::provider_client(&db_path, store, model_opt).await?;
+    let system = if instructions.trim().is_empty() {
+        format!("You are LOOP's {agent} specialist.")
+    } else {
+        instructions
+    };
+    let conversation = store
+        .create_conversation(
+            &prompt.chars().take(60).collect::<String>(),
+            agent,
+            &chosen,
+            None,
+        )
+        .await
+        .ok();
+    if let Some(id) = conversation.as_deref() {
+        let _ = store
+            .append_message(id, loop_core::Role::User, prompt, Some(&chosen))
+            .await;
+    }
+    let mut chat = loop_agent::Chat::new(client, Some(chosen.clone()), system);
+    let answer = chat.send(prompt, |_| {}).await.map_err(|e| e.to_string())?;
+    if let Some(id) = conversation.as_deref() {
+        let _ = store
+            .append_message(id, loop_core::Role::Assistant, &answer, Some(&chosen))
+            .await;
+    }
+    Ok(answer)
+}
+
+/// Run one task now. `reminder`, `report`, `scan`, `workflow` and `agent` run
+/// in Rust. Other kinds say so and leave the saved task unchanged.
 #[allow(clippy::too_many_arguments)]
 async fn run_task(
     store: &loop_storage::Store,
@@ -1170,6 +1230,10 @@ async fn run_task(
                 Err(e) => return format!("run failed: {e}"),
             }
         }
+        "agent" => match run_agent_task(store, &params, prompt).await {
+            Ok(text) => text,
+            Err(e) => return format!("run failed: {e}"),
+        },
         other => {
             return format!(
                 "run failed: scheduled task kind `{other}` needs the Python scheduler engine; not ported to Rust yet. Nothing was run."
