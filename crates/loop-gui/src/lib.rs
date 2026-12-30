@@ -391,7 +391,17 @@ impl App {
                     Ok(()) => {
                         self.status = "Deleted.".to_string();
                         if let Some(id) = self.selected_conversation.take() {
+                            let removed = self
+                                .conversations
+                                .iter()
+                                .find(|(cid, _)| cid == &id)
+                                .map(|(_, title)| title.clone());
                             self.conversations.retain(|(cid, _)| cid != &id);
+                            if let Some(title) = removed {
+                                if let Some(pos) = self.sessions.iter().position(|s| s == &title) {
+                                    self.sessions.remove(pos);
+                                }
+                            }
                             self.conversation_messages.clear();
                         }
                     }
@@ -409,14 +419,17 @@ impl App {
                     Ok(()) => {
                         self.status = "Renamed.".to_string();
                         if let Some(id) = &self.selected_conversation {
+                            let mut old_title = None;
                             for (cid, title) in &mut self.conversations {
                                 if cid == id {
+                                    old_title = Some(title.clone());
                                     *title = self.rename_title.clone();
                                 }
                             }
-                            for s in &mut self.sessions {
-                                // sessions only stores titles; best effort no id. Leave as is.
-                                let _ = s;
+                            if let Some(old) = old_title {
+                                if let Some(pos) = self.sessions.iter().position(|s| s == &old) {
+                                    self.sessions[pos] = self.rename_title.clone();
+                                }
                             }
                         }
                     }
