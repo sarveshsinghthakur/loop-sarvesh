@@ -234,8 +234,9 @@ remove, enable, disable, test, tools), `/code` (analyze, plan, preview, apply, r
 stop, add, save, list, show, script, instruction), `/macro` (list, show,
 create, delete, run), `/schedule` (list, parse, pause, resume, delete, run, tick) and
 `/computer` (status, permissions, on, off, stop, url, app, folder, screenshots,
-applications, profiles, windows, open, screenshot, local, inspect) and `/plan`
-(new plan, show, approve).
+applications, profiles, windows, open, screenshot, local, inspect, plan) and
+`/plan` (new plan, show, approve). `/connectors` supports list, add, test, run,
+remove and audit.
 
 Also ready: `/stt <audio-file>`, `/mic [seconds] [--send]`, `/call <number>
 [:: first message] --yes` and `/team <objective>`. Speech uses Gemini or
@@ -345,8 +346,11 @@ Parts that still say "not ported" in the Rust CLI:
   the saved profiles in `operator_profiles` and the shared `operator_context`
   setting. It lists visible windows, opens an approved URL or allowlisted app,
   and saves a screenshot (with consent) to the data folder's `screenshots`.
-  Browser runs, browser plans and browser control need the Python computer
-  runtime; they are not ported.
+  `/computer plan <instruction>` builds the same browser actions as
+  `PlaywrightAdapter.plan`: navigation, search, app open, desktop document
+  creation, form fill, click/type/press, wait, scroll and a final screenshot.
+  Browser runs and browser control need the Python computer runtime; they are
+  not ported.
 - `/plan <objective>` builds the plan with the same deterministic rules as
   `planner.py` and writes the `operator_tasks`, `operator_task_events` and
   `operator_notifications` rows. `/plan show` and `/plan approve` mark steps

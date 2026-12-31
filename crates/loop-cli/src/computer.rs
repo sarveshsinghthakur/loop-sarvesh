@@ -4,8 +4,9 @@
 //! part of `backend/operator/context.py` and the `status`, `permissions`, `on`,
 //! `off`, `stop`, `url`, `app`, `folder`, `screenshots`, `applications`,
 //! `profiles`, `windows`, `open`, `screenshot`, `local` and `inspect`
-//! subcommands of `_cmd_computer`. Browser plans and runs need the Python
-//! browser runtime; they are not ported.
+//! subcommands of `_cmd_computer`, plus `plan` (the deterministic browser
+//! action planner from `adapter.py`). Browser runs need the Python browser
+//! runtime; they are not ported.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -608,6 +609,406 @@ fn take_screenshot(destination: &Path) -> Result<String, String> {
     Ok(backend)
 }
 
+// ---------------------------------------------------------------- browser plan
+
+const BROWSER_ACTION_TYPES: [&str; 10] = [
+    "navigate",
+    "search",
+    "click",
+    "type",
+    "screenshot",
+    "scroll",
+    "wait",
+    "press",
+    "fill_form",
+    "verify",
+];
+
+struct PlanPatterns {
+    url: regex::Regex,
+    bare_domain: regex::Regex,
+    bare_domain_plain: regex::Regex,
+    app: regex::Regex,
+    browser: regex::Regex,
+    search: regex::Regex,
+    content: regex::Regex,
+    content_fallback: regex::Regex,
+    save: regex::Regex,
+    fill_form: regex::Regex,
+    fill_using: regex::Regex,
+    click_quoted: regex::Regex,
+    click_label: regex::Regex,
+    type_into: regex::Regex,
+    press: regex::Regex,
+    wait: regex::Regex,
+    scroll: regex::Regex,
+    sensitive: regex::Regex,
+}
+
+fn plan_patterns() -> &'static PlanPatterns {
+    static CELL: std::sync::OnceLock<PlanPatterns> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        let build = |pattern: &str| regex::Regex::new(pattern).expect("plan pattern");
+        PlanPatterns {
+            url: build(r#"https?://[^\s\"'<>]+"#),
+            bare_domain: build(
+                r#"(?i)(?:^|\b)(?:go\s+to|open|visit|navigate\s+to|browse\s+to|load)\s+(?:the\s+)?(?:website\s+|site\s+|page\s+)?((?:[a-z0-9-]+\.)+[a-z]{2,})(/[^\s\"'<>]*)?"#,
+            ),
+            bare_domain_plain: build(
+                r#"(?i)(?:^|\s)((?:[a-z0-9-]+\.)+(?:com|org|net|io|dev|ai|app|co|in|edu|gov|me|info|xyz)(/[^\s\"'<>]*)?)"#,
+            ),
+            app: build(
+                r#"(?i)\b(?:open|launch|start)\s+(?:the\s+)?(microsoft word|word|microsoft excel|excel|powerpoint|notepad|calculator|paint|explorer|file explorer|vs code|vscode|visual studio code|outlook|teams)\b"#,
+            ),
+            browser: build(
+                r#"(?i)\b(?:open|launch|start)\s+(?:the\s+)?(google chrome|chrome|microsoft edge|edge|firefox|browser)\b"#,
+            ),
+            search: build(
+                r#"(?i)\bsearch(?:\s+(?:for|about))?\s+[\"']?(.+?)[\"']?(?:\s+on\s+(google|youtube|bing))?\s*$"#,
+            ),
+            content: build(r#"(?i)(?:with|containing|saying|that says|text)\s+[\"']([^\"']+)[\"']"#),
+            content_fallback: build(
+                r#"(?i)(?:create|make|write|new)\s+(?:a\s+)?(?:new\s+)?(?:document|file|note)\s*(?:with|containing|saying)?\s*[:\-]?\s*(.+?)(?:\s+and\s+save|\s+in\s+|$)"#,
+            ),
+            save: build(
+                r#"(?i)(?:save\s+(?:it\s+)?(?:as|to)\s+|file\s+name\s+)[\"']?([^\s\"']+)[\"']?"#,
+            ),
+            fill_form: build(r"\b(fill|complete|populate)\b"),
+            fill_using: build(r"\bfill\b.*\busing my\b"),
+            click_quoted: build(r#"(?i)click(?:\s+on)?\s+[\"'`]([^\"'`]+)[\"'`]"#),
+            click_label: build(
+                r#"(?i)click\s+(?:the\s+)?(?:button\s+|link\s+)?([A-Za-z][A-Za-z0-9 ]{1,40}?)(?:\s+button|\s+link)?(?:\s*$|,|\.)"#,
+            ),
+            type_into: build(
+                r#"(?i)type\s+[\"'`]([^\"'`]*)[\"'`]\s+(?:into|in)\s+[\"'`]([^\"'`]+)[\"'`]"#,
+            ),
+            press: build(r#"(?i)press\s+[\"'`]([^\"'`]+)[\"'`]"#),
+            wait: build(r#"(?i)\bwait\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)?\b"#),
+            scroll: build(r#"(?i)\bscroll\s+(down|up)(?:\s+(\d+))?"#),
+            sensitive: build(
+                r#"(?i)\b(submit|send|pay|buy|purchase|delete|remove|install|checkout|order|confirm booking)\b"#,
+            ),
+        }
+    })
+}
+
+fn plan_action(kind: &str, target: &str, value: &str, description: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": kind,
+        "target": target,
+        "value": value,
+        "description": description,
+        "sensitive": false,
+    })
+}
+
+fn with_sensitive(mut action: serde_json::Value, sensitive: bool) -> serde_json::Value {
+    if let Some(obj) = action.as_object_mut() {
+        obj.insert("sensitive".into(), serde_json::Value::Bool(sensitive));
+    }
+    action
+}
+
+fn format_number(value: f64) -> String {
+    if (value.fract()).abs() < f64::EPSILON {
+        format!("{}", value as i64)
+    } else {
+        let text = format!("{value}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Turn a plain-language instruction into browser actions, using the same
+/// deterministic rules as `PlaywrightAdapter.plan` in `adapter.py`.
+pub fn plan_browser_actions(instruction: &str) -> Vec<serde_json::Value> {
+    let p = plan_patterns();
+    let text = instruction.trim();
+    let low = text.to_lowercase();
+    let mut actions: Vec<serde_json::Value> = Vec::new();
+
+    let mut url = String::new();
+    if let Some(m) = p.url.find(text) {
+        url = m
+            .as_str()
+            .trim_end_matches(|c: char| ").,;".contains(c))
+            .to_string();
+    } else if let Some(c) = p.bare_domain.captures(text) {
+        let host = c
+            .get(1)
+            .map(|m| m.as_str().to_lowercase())
+            .unwrap_or_default();
+        let path = c.get(2).map(|m| m.as_str()).unwrap_or("");
+        url = format!("https://{host}{path}");
+    } else if let Some(c) = p.bare_domain_plain.captures(text) {
+        let skip_words = ["word", "excel", "notepad", "document", "file", "folder"];
+        let blocked = skip_words.iter().any(|w| low.contains(w));
+        if !blocked {
+            let host = c
+                .get(1)
+                .map(|m| m.as_str().to_lowercase())
+                .unwrap_or_default();
+            let path = c.get(2).map(|m| m.as_str()).unwrap_or("");
+            url = format!("https://{host}{path}");
+        }
+    }
+
+    let app_match = p.app.captures(text);
+    let browser_match = p.browser.captures(text);
+
+    if let Some(c) = &browser_match {
+        if url.is_empty() {
+            let name = c
+                .get(1)
+                .map(|m| m.as_str().to_lowercase())
+                .unwrap_or_default();
+            let description = format!("Open {}", c.get(1).map(|m| m.as_str()).unwrap_or(""));
+            actions.push(plan_action("open_app", &name, "", &description));
+        }
+    }
+
+    if let Some(c) = &app_match {
+        if url.is_empty() {
+            let raw_app = c.get(1).map(|m| m.as_str()).unwrap_or("");
+            let lower_app = raw_app.to_lowercase();
+            let key = match lower_app.as_str() {
+                "word" | "microsoft word" => "word",
+                "excel" | "microsoft excel" => "excel",
+                "explorer" | "file explorer" => "explorer",
+                "vs code" | "vscode" | "visual studio code" => "vscode",
+                other => other,
+            };
+            actions.push(plan_action("open_app", key, "", &format!("Open {raw_app}")));
+        }
+    }
+
+    if let Some(c) = p.search.captures(text) {
+        let query = c
+            .get(1)
+            .map(|m| m.as_str().trim().trim_end_matches('.').to_string())
+            .unwrap_or_default();
+        let engine = c
+            .get(2)
+            .map(|m| m.as_str().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "google".to_string());
+        if !query.is_empty() && !query.to_lowercase().starts_with("http") {
+            let mut title = engine.clone();
+            if let Some(first) = title.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            actions.push(plan_action(
+                "search",
+                &query,
+                &engine,
+                &format!("Search {title} for: {query}"),
+            ));
+            url.clear();
+        }
+    }
+
+    if !url.is_empty() {
+        actions.push(plan_action(
+            "navigate",
+            &url,
+            "",
+            &format!("Navigate to {url}"),
+        ));
+    }
+
+    if app_match.is_some() && url.is_empty() && !low.contains("search") {
+        let mut content = String::new();
+        if let Some(c) = p.content.captures(text) {
+            content = c.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+        }
+        if content.is_empty() {
+            if let Some(c) = p.content_fallback.captures(text) {
+                content = c
+                    .get(1)
+                    .map(|m| {
+                        m.as_str()
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+            }
+        }
+        if !content.is_empty() {
+            actions.push(plan_action(
+                "desktop_type",
+                "",
+                &content,
+                "Write the document content",
+            ));
+        }
+        if low.contains("save") {
+            let path = p
+                .save
+                .captures(text)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| {
+                    let reports = LoopPaths::discover().root.join("reports");
+                    let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+                    reports
+                        .join(format!("loop_document_{stamp}.txt"))
+                        .display()
+                        .to_string()
+                });
+            actions.push(plan_action(
+                "save_document",
+                "",
+                &path,
+                &format!("Save the document to {path}"),
+            ));
+        }
+    }
+
+    let fill_context = p.fill_form.is_match(&low)
+        && (low.contains("form")
+            || low.contains("document")
+            || low.contains("application")
+            || low.contains("field"))
+        && (low.contains("profile")
+            || low.contains("saved")
+            || low.contains("my information")
+            || low.contains("my details")
+            || low.contains("my info")
+            || low.contains("my data")
+            || low.contains("approved"));
+    if fill_context || p.fill_using.is_match(&low) {
+        actions.push(plan_action(
+            "fill_form",
+            "",
+            "",
+            "Fill the form fields from the saved user profile",
+        ));
+    }
+
+    for c in p.click_quoted.captures_iter(text) {
+        let selector = c.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if !selector.is_empty() {
+            let action = plan_action("click", selector, "", &format!("Click {selector}"));
+            let sensitive = p.sensitive.is_match(selector);
+            actions.push(with_sensitive(action, sensitive));
+        }
+    }
+
+    for c in p.click_label.captures_iter(text) {
+        let label = c.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if label.is_empty()
+            || ["on", "the", "a", "an"].contains(&label.to_lowercase().as_str())
+            || label.starts_with(['#', '.', '['])
+        {
+            continue;
+        }
+        if !label.contains(['#', '.', '[', '=']) {
+            let already = actions.iter().any(|a| {
+                a.get("type").and_then(|v| v.as_str()) == Some("click")
+                    && a.get("target").and_then(|v| v.as_str()) == Some(label)
+            });
+            if !already {
+                let target = format!("text={label}");
+                let action = plan_action("click", &target, "", &format!("Click {label}"));
+                let sensitive = p.sensitive.is_match(label);
+                actions.push(with_sensitive(action, sensitive));
+            }
+        }
+    }
+
+    for c in p.type_into.captures_iter(text) {
+        let value = c.get(1).map(|m| m.as_str()).unwrap_or("");
+        let selector = c.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+        actions.push(plan_action(
+            "type",
+            selector,
+            value,
+            &format!("Type into {selector}"),
+        ));
+    }
+
+    for c in p.press.captures_iter(text) {
+        let key = c.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if !key.is_empty() {
+            actions.push(plan_action("press", "", key, &format!("Press {key}")));
+        }
+    }
+
+    if let Some(c) = p.wait.captures(text) {
+        if let Some(secs) = c.get(1).and_then(|m| m.as_str().parse::<f64>().ok()) {
+            let secs = secs.min(30.0);
+            actions.push(plan_action(
+                "wait",
+                "",
+                &format_number(secs),
+                &format!("Wait {}s", format_number(secs)),
+            ));
+        }
+    }
+
+    if let Some(c) = p.scroll.captures(text) {
+        let direction = c
+            .get(1)
+            .map(|m| m.as_str().to_lowercase())
+            .unwrap_or_default();
+        let px: i64 = c
+            .get(2)
+            .and_then(|m| m.as_str().parse::<i64>().ok())
+            .unwrap_or(600);
+        let value = if direction == "down" { px } else { -px };
+        actions.push(plan_action(
+            "scroll",
+            "",
+            &value.to_string(),
+            &format!("Scroll {direction} {px}px"),
+        ));
+    }
+
+    let has_browser = actions.iter().any(|a| {
+        a.get("type")
+            .and_then(|v| v.as_str())
+            .map(|kind| BROWSER_ACTION_TYPES.contains(&kind))
+            .unwrap_or(false)
+    });
+    if has_browser {
+        actions.push(plan_action("screenshot", "", "", "Capture the page"));
+    }
+    if actions.is_empty() {
+        actions.push(plan_action(
+            "screenshot",
+            "",
+            "",
+            "Capture the current page",
+        ));
+    }
+    actions
+}
+
+async fn computer_plan(raw: &str, tokens: &[&str]) {
+    let instruction = raw[tokens[0].len()..].trim();
+    if instruction.is_empty() {
+        println!("Usage: `/computer plan <instruction>`");
+        return;
+    }
+    let actions = plan_browser_actions(instruction);
+    println!("Browser plan");
+    println!();
+    for (i, action) in actions.iter().enumerate() {
+        let kind = action.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let target = action.get("target").and_then(|v| v.as_str()).unwrap_or("");
+        let value = action.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        let detail = if !target.is_empty() { target } else { value };
+        let description = action
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        println!("{}. {kind} · {detail} · {description}", i + 1);
+    }
+    println!();
+    println!("Run it in the Python app with `/computer run <same instruction> --approve`; browser execution is not ported to the Rust CLI yet.");
+}
+
 // ------------------------------------------------------------------ command
 
 /// Save one or more fields of `computer_permissions` and print a summary.
@@ -910,8 +1311,11 @@ pub async fn computer_command(args: &str) {
         "screenshot" => {
             computer_screenshot(&store, enabled, screenshots).await;
         }
-        "plan" | "run" => {
-            println!("/computer {sub} needs the Python browser runtime; not ported to the Rust CLI yet. The Python app still has it.");
+        "plan" => {
+            computer_plan(raw, &tokens).await;
+        }
+        "run" => {
+            println!("/computer run needs the Python browser runtime; not ported to the Rust CLI yet. The Python app still has it.");
         }
         other => println!(
             "Unknown /computer subcommand `{other}`. Try status, on, off, stop, url, app, folder, screenshots, permissions, applications, profiles, windows, open, screenshot, local, inspect, plan or run."
@@ -1273,5 +1677,94 @@ async fn computer_screenshot(store: &loop_storage::Store, enabled: bool, screens
             println!("Screenshot saved to `{}` ({backend}).", target.display());
         }
         Err(e) => println!("{e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(actions: &[serde_json::Value]) -> Vec<String> {
+        actions
+            .iter()
+            .map(|a| a["type"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn plans_navigation_and_screenshot() {
+        let actions = plan_browser_actions("open https://example.com and report a summary");
+        assert_eq!(kinds(&actions), vec!["navigate", "screenshot"]);
+        assert_eq!(actions[0]["target"], "https://example.com");
+        assert_eq!(actions[0]["description"], "Navigate to https://example.com");
+        assert_eq!(actions[1]["description"], "Capture the page");
+    }
+
+    #[test]
+    fn plans_a_search_instead_of_navigation() {
+        let actions = plan_browser_actions("search for fastapi docs on google");
+        assert_eq!(kinds(&actions), vec!["search", "screenshot"]);
+        assert_eq!(actions[0]["target"], "fastapi docs");
+        assert_eq!(actions[0]["value"], "google");
+        assert_eq!(actions[0]["description"], "Search Google for: fastapi docs");
+    }
+
+    #[test]
+    fn plans_bare_domains() {
+        let actions = plan_browser_actions("go to google.com");
+        assert_eq!(actions[0]["type"], "navigate");
+        assert_eq!(actions[0]["target"], "https://google.com");
+    }
+
+    #[test]
+    fn plans_desktop_document_creation() {
+        let actions = plan_browser_actions(
+            "open word and create a document with \"hello world\" and save as report.txt",
+        );
+        let found: Vec<String> = kinds(&actions);
+        assert!(found.contains(&"open_app".to_string()), "{found:?}");
+        assert!(found.contains(&"desktop_type".to_string()), "{found:?}");
+        assert!(found.contains(&"save_document".to_string()), "{found:?}");
+        let typed = actions
+            .iter()
+            .find(|a| a["type"] == "desktop_type")
+            .unwrap();
+        assert_eq!(typed["value"], "hello world");
+        let saved = actions
+            .iter()
+            .find(|a| a["type"] == "save_document")
+            .unwrap();
+        assert_eq!(saved["value"], "report.txt");
+    }
+
+    #[test]
+    fn plans_click_type_press_wait_and_marks_sensitive_clicks() {
+        let actions = plan_browser_actions(
+            "click \"Submit\" and type \"hi\" into \"#q\" and press \"Enter\" then wait 5s",
+        );
+        let found = kinds(&actions);
+        assert!(found.contains(&"click".to_string()));
+        assert!(found.contains(&"type".to_string()));
+        assert!(found.contains(&"press".to_string()));
+        assert!(found.contains(&"wait".to_string()));
+        assert_eq!(found.last().map(String::as_str), Some("screenshot"));
+        let click = actions.iter().find(|a| a["type"] == "click").unwrap();
+        assert_eq!(click["target"], "Submit");
+        assert_eq!(click["sensitive"], true);
+        let typed = actions.iter().find(|a| a["type"] == "type").unwrap();
+        assert_eq!(typed["target"], "#q");
+        assert_eq!(typed["value"], "hi");
+        let pressed = actions.iter().find(|a| a["type"] == "press").unwrap();
+        assert_eq!(pressed["value"], "Enter");
+        let waited = actions.iter().find(|a| a["type"] == "wait").unwrap();
+        assert_eq!(waited["value"], "5");
+        assert_eq!(waited["description"], "Wait 5s");
+    }
+
+    #[test]
+    fn empty_plan_captures_the_current_page() {
+        let actions = plan_browser_actions("something vague");
+        assert_eq!(kinds(&actions), vec!["screenshot"]);
+        assert_eq!(actions[0]["description"], "Capture the current page");
     }
 }
