@@ -10,6 +10,7 @@
 //!   loop-rs tool run cargo -- test --workspace
 //!   loop-rs download https://example.com/
 //!   loop-rs security scan-url https://example.com/
+//!   loop-rs scheduler --once
 //!   loop-rs commands
 
 use anyhow::{bail, Context, Result};
@@ -66,6 +67,15 @@ enum Command {
     },
     /// Open the chat screen in the terminal.
     Ui,
+    /// Run due scheduled tasks once, or keep a background loop.
+    Scheduler {
+        /// Run the due tasks once and exit.
+        #[arg(long)]
+        once: bool,
+        /// Seconds between checks in the loop.
+        #[arg(long, default_value_t = 15)]
+        interval: u64,
+    },
     /// List the slash commands of the chat screen.
     Commands {
         /// Show only the commands that match this text.
@@ -299,6 +309,7 @@ async fn main() -> Result<()> {
             yes,
         } => verify(&criteria, root, task, json, yes)?,
         Command::Ui => ui(&db_path).await?,
+        Command::Scheduler { once, interval } => scheduler(&db_path, once, interval).await?,
         Command::Commands { query } => list_commands(&query.join(" ")),
         Command::Doctor => doctor(&paths, &db_path).await?,
         Command::History { limit } => history(&db_path, limit).await?,
@@ -373,6 +384,43 @@ async fn main() -> Result<()> {
         },
     }
     Ok(())
+}
+
+async fn scheduler(db_path: &Path, once: bool, interval: u64) -> Result<()> {
+    let store = Store::open(db_path).await?;
+    if once {
+        let results = schedule::run_due(&store, chrono::Utc::now()).await;
+        if results.is_empty() {
+            println!("No scheduled tasks are due.");
+        }
+        for (name, ok, message) in results {
+            if ok {
+                println!(
+                    "Ran `{name}`: ok - {}",
+                    message.chars().take(200).collect::<String>()
+                );
+            } else {
+                println!("`{name}` failed: {message}");
+            }
+        }
+        return Ok(());
+    }
+    let interval = interval.max(1);
+    println!("Scheduler loop started (every {interval} s). Press Ctrl+C to stop.");
+    loop {
+        let results = schedule::run_due(&store, chrono::Utc::now()).await;
+        for (name, ok, message) in results {
+            if ok {
+                println!(
+                    "Ran `{name}`: ok - {}",
+                    message.chars().take(200).collect::<String>()
+                );
+            } else {
+                println!("`{name}` failed: {message}");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+    }
 }
 
 async fn doctor(paths: &LoopPaths, db_path: &std::path::Path) -> Result<()> {

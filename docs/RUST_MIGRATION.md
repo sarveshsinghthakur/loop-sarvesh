@@ -232,7 +232,7 @@ history, report, `pause|resume|stop <id>` on operator tasks, and
 remove, enable, disable, test, tools), `/code` (analyze, plan, preview, apply, run, git), `/theme` (list, set, show), `/voice`
 (status, on, off, voices, say, test), `/image` (config, history, and `<prompt> [--ratio W:H]` through Gemini/Imagen, OpenAI or Stability with the vault key `image:<provider>`), `/record` (start, pause, resume,
 stop, add, save, list, show, script, instruction), `/macro` (list, show,
-create, delete, run), `/schedule` (list, parse, pause, resume, delete, run) and
+create, delete, run), `/schedule` (list, parse, pause, resume, delete, run, tick) and
 `/computer` (status, permissions, on, off, stop, url, app, folder, screenshots,
 applications, profiles, windows, open, screenshot, local, inspect) and `/plan`
 (new plan, show, approve).
@@ -300,16 +300,23 @@ Parts that still say "not ported" in the Rust CLI:
   engine and is not ported. A saved recording runs with `/workflow run` as far
   as its `browser` step, which reports that it is not ported.
 - `/schedule` parses requests with the same rules as `nl.py` and computes the
-  next run time in the named timezone. `/schedule run` runs `reminder` tasks,
-  `report` tasks (a summary of the saved scan, finding, quarantine and
-  remediation rows), `scan` tasks (the Rust security checks on every file
-  under `params.path`, saved as a new scan row with `loop-rust` findings) and
-  `workflow` tasks (through `/workflow run` with approval) and `agent` tasks
-  (through `loop-agent` on the named agent profile and the active provider,
-  with the turn saved as a conversation). The agent task call is not tested
-  against a live provider in the migration checks. The background scheduler
-  loop is not ported: a saved task runs only when `/schedule run` or the Python
-  app runs it.
+  next run time in the named timezone. `/schedule run` and `/schedule tick`
+  run `reminder` tasks, `report` tasks (a summary of the saved scan, finding,
+  quarantine and remediation rows), `scan` tasks (the Rust security checks on
+  every file under `params.path`, saved as a new scan row with `loop-rust`
+  findings), `workflow` tasks (through `/workflow run` with approval) and
+  `agent` tasks (through `loop-agent` on the named agent profile and the
+  active provider, with the turn saved as a conversation). The agent task
+  call is not tested against a live provider in the migration checks. The
+  background scheduler loop runs in Rust through `loop-rs scheduler`: it runs
+  the enabled, approved, unpaused tasks whose `next_run` has come, every 15 s
+  (or with `--interval`), or once with `--once`. Like Python, it saves a
+  `schedule_runs` row, retries a failed task while `retry_count < retries`
+  with `retry_delay_s`, moves `next_run` for scheduled runs, disables a `once`
+  task that succeeded, and writes an `audit_log` row with `manual: false`.
+  `/schedule run` is a manual run: it does not move `next_run`. The loop was
+  tested in the migration checks only by calling `run_due` in tests, not as a
+  long-running process.
 - `/computer` reads and writes the shared `computer_permissions` setting,
   the saved profiles in `operator_profiles` and the shared `operator_context`
   setting. It lists visible windows, opens an approved URL or allowlisted app,

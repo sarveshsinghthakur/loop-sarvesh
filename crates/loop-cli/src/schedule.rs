@@ -1,10 +1,10 @@
 //! `/schedule` — natural-language scheduled tasks.
 //!
 //! Ports `backend/scheduling/nl.py` (`parse_schedule`, `describe`,
-//! `compute_next`) and the list / parse / pause / resume / delete parts of
-//! `backend/scheduling/service.py`. The background scheduler loop is not
-//! ported: tasks saved here run only when the Python app or `/schedule run`
-//! runs them. `/schedule run` executes `reminder`, `report`, `scan`, `workflow`
+//! `compute_next`) and `backend/scheduling/service.py` (the list / parse /
+//! pause / resume / delete parts, `tick` and `_run`). The background loop runs
+//! through `loop-rs scheduler` (or one pass with `/schedule tick`).
+//! `/schedule run` executes `reminder`, `report`, `scan`, `workflow`
 //! and `agent` tasks; other kinds say that they are not ported.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
@@ -602,7 +602,7 @@ async fn audit(store: &loop_storage::Store, action: &str, detail: serde_json::Va
     let _ = store.execute(&sql).await;
 }
 
-/// Handle `/schedule [list | parse <text> | <natural language> [--confirm] | pause|resume|delete|run <id>]`.
+/// Handle `/schedule [list | tick | parse <text> | <natural language> [--confirm] | pause|resume|delete|run <id>]`.
 pub async fn schedule_command(args: &str) {
     let raw = args.trim();
     let tokens: Vec<&str> = raw.split_whitespace().collect();
@@ -669,6 +669,29 @@ pub async fn schedule_command(args: &str) {
         match serde_json::to_string_pretty(&value) {
             Ok(text) => println!("{text}"),
             Err(e) => println!("error: {e}"),
+        }
+        return;
+    }
+
+    if lower == "tick" {
+        let Some(store) = write_db().await else {
+            println!("Could not open the database for writing.");
+            return;
+        };
+        let results = run_due(&store, Utc::now()).await;
+        if results.is_empty() {
+            println!("No scheduled tasks are due.");
+            return;
+        }
+        for (name, ok, message) in results {
+            if ok {
+                println!(
+                    "Ran `{name}`: ok - {}",
+                    message.chars().take(200).collect::<String>()
+                );
+            } else {
+                println!("`{name}` failed: {message}");
+            }
         }
         return;
     }
@@ -867,7 +890,7 @@ async fn task_action(
             }
         }
         _ => {
-            run_task(
+            match run_task(
                 store,
                 id,
                 name,
@@ -876,8 +899,13 @@ async fn task_action(
                 requires_approval,
                 approved,
                 prompt,
+                true,
             )
             .await
+            {
+                Ok(_) => format!("Ran `{name}`: ok"),
+                Err(e) => format!("run failed: {e}"),
+            }
         }
     }
 }
@@ -1178,21 +1206,105 @@ async fn run_agent_task(
     Ok(answer)
 }
 
-/// Run one task now. `reminder`, `report`, `scan`, `workflow` and `agent` run
-/// in Rust. Other kinds say so and leave the saved task unchanged.
+/// Parse a stored timestamp (`YYYY-MM-DD HH:MM:SS.ffffff`, UTC, or ISO text).
+fn parse_db_time(text: &str) -> Option<DateTime<Utc>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(text) {
+        return Some(parsed.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(text, fmt) {
+            return Some(naive.and_utc());
+        }
+    }
+    None
+}
+
+/// Enabled, approved, unpaused tasks whose next run time has come, like
+/// `SchedulingService.tick`.
+pub(crate) async fn due_tasks(store: &loop_storage::Store, now: DateTime<Utc>) -> Vec<Vec<String>> {
+    let rows = store.query_text(task_rows_sql()).await.unwrap_or_default();
+    rows.into_iter()
+        .filter(|row| {
+            row.get(6).map(String::as_str) == Some("0")
+                && row.get(7).map(String::as_str) == Some("1")
+                && row.get(9).map(String::as_str) == Some("1")
+        })
+        .filter(|row| {
+            row.get(10)
+                .and_then(|text| parse_db_time(text))
+                .map(|next| next <= now)
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Run every task whose time has come, like one `tick` of the Python loop.
+/// Returns `(name, ok, message)` for each task that ran.
+pub(crate) async fn run_due(
+    store: &loop_storage::Store,
+    now: DateTime<Utc>,
+) -> Vec<(String, bool, String)> {
+    let mut results = Vec::new();
+    for row in due_tasks(store, now).await {
+        let id = row.first().cloned().unwrap_or_default();
+        let name = row.get(1).cloned().unwrap_or_default();
+        let prompt = row.get(3).cloned().unwrap_or_default();
+        let schedule: serde_json::Value = row
+            .get(4)
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let task_tz = row.get(5).cloned().unwrap_or_else(|| "UTC".to_string());
+        let requires_approval = row.get(8).map(String::as_str) == Some("1");
+        let approved = row.get(9).map(String::as_str) == Some("1");
+        let task_name = name.clone();
+        match run_task(
+            store,
+            &id,
+            &name,
+            &schedule,
+            &task_tz,
+            requires_approval,
+            approved,
+            &prompt,
+            false,
+        )
+        .await
+        {
+            Ok(output) => results.push((task_name, true, output)),
+            Err(e) => results.push((task_name, false, e)),
+        }
+    }
+    results
+}
+
+/// Run one task, like `SchedulingService._run`. `manual` is true for
+/// `/schedule run`; the background loop uses `manual = false`. It records a
+/// `schedule_runs` row, handles retries and moves `next_run` for scheduled
+/// runs. `reminder`, `report`, `scan`, `workflow` and `agent` run in Rust;
+/// other kinds fail with a clear message.
 #[allow(clippy::too_many_arguments)]
 async fn run_task(
     store: &loop_storage::Store,
     id: &str,
-    name: &str,
+    _name: &str,
     schedule: &serde_json::Value,
     task_tz: &str,
     requires_approval: bool,
     approved: bool,
     prompt: &str,
-) -> String {
+    manual: bool,
+) -> Result<String, String> {
     if requires_approval && !approved {
-        return "run failed: Task is not approved yet".to_string();
+        return Err("Task is not approved yet".to_string());
     }
     let row = store
         .query_text(&format!(
@@ -1209,73 +1321,115 @@ async fn run_task(
         .get(1)
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or(serde_json::Value::Null);
-    let output = match kind.as_str() {
-        "reminder" => format!("Reminder: {prompt}"),
-        "report" => security_dashboard(store).await,
-        "scan" => match run_scan(store, &params).await {
-            Ok(text) => text,
-            Err(e) => return format!("run failed: {e}"),
-        },
-        "workflow" => {
-            let Some(workflow_id) = params.get("workflow_id").and_then(|v| v.as_str()) else {
-                return "run failed: workflow task needs params.workflow_id".to_string();
-            };
-            let db_path = loop_core::LoopPaths::discover().database();
-            match crate::workflow::run_by_id(store, &db_path, workflow_id, "schedule", true).await {
-                Ok(run) => {
-                    let run_id = run.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let status = run.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                    format!("Workflow run {run_id}: {status}")
+    let run_id = new_hex_id();
+    let started = db_time(Utc::now());
+    let insert_run = format!(
+        "insert into schedule_runs (id, task_id, status, attempt, output, error, started_at, finished_at) \
+         values ({}, {}, 'running', 1, '', '', {}, null)",
+        sql_text(&run_id),
+        sql_text(id),
+        sql_text(&started)
+    );
+    if let Err(e) = store.execute(&insert_run).await {
+        return Err(e.to_string());
+    }
+    let _ = store
+        .execute(&format!(
+            "update schedule_tasks set last_status = 'running' where id = {}",
+            sql_text(id)
+        ))
+        .await;
+    let result = match kind.as_str() {
+        "reminder" => Ok(format!("Reminder: {prompt}")),
+        "report" => Ok(security_dashboard(store).await),
+        "scan" => run_scan(store, &params).await,
+        "workflow" => match params.get("workflow_id").and_then(|v| v.as_str()) {
+            Some(workflow_id) => {
+                let db_path = loop_core::LoopPaths::discover().database();
+                match crate::workflow::run_by_id(store, &db_path, workflow_id, "schedule", true)
+                    .await
+                {
+                    Ok(run) => {
+                        let run_id = run.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let status = run.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                        Ok(format!("Workflow run {run_id}: {status}"))
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => return format!("run failed: {e}"),
             }
-        }
-        "agent" => match run_agent_task(store, &params, prompt).await {
-            Ok(text) => text,
-            Err(e) => return format!("run failed: {e}"),
+            None => Err("workflow task needs params.workflow_id".to_string()),
         },
-        other => {
-            return format!(
-                "run failed: scheduled task kind `{other}` needs the Python scheduler engine; not ported to Rust yet. Nothing was run."
-            )
-        }
+        "agent" => run_agent_task(store, &params, prompt).await,
+        other => Err(format!(
+            "scheduled task kind `{other}` needs the Python scheduler engine; not ported to Rust yet. Nothing was run."
+        )),
     };
     let now = Utc::now();
     let now_text = db_time(now);
-    let run_id = new_hex_id();
-    let run_sql = format!(
-        "insert into schedule_runs (id, task_id, status, attempt, output, error, started_at, finished_at) \
-         values ({}, {}, 'done', 1, {}, '', {}, {})",
-        sql_text(&run_id),
-        sql_text(id),
-        sql_text(&output),
+    let error = result.clone().err().unwrap_or_default();
+    let output = result.as_deref().unwrap_or("");
+    let run_status = if error.is_empty() { "done" } else { "error" };
+    let run_update = format!(
+        "update schedule_runs set status = {}, output = {}, error = {}, finished_at = {} where id = {}",
+        sql_text(run_status),
+        sql_text(output),
+        sql_text(&error),
         sql_text(&now_text),
-        sql_text(&now_text)
+        sql_text(&run_id)
     );
-    if let Err(e) = store.execute(&run_sql).await {
-        return format!("run failed: {e}");
-    }
+    let _ = store.execute(&run_update).await;
+    let counts = store
+        .query_text(&format!(
+            "select coalesce(retries,0), coalesce(retry_delay_s,0), coalesce(retry_count,0) \
+             from schedule_tasks where id = {}",
+            sql_text(id)
+        ))
+        .await
+        .unwrap_or_default();
+    let count_row = counts.first().cloned().unwrap_or_default();
+    let retries: i64 = count_row.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let retry_delay: i64 = count_row.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let retry_count: i64 = count_row.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
     let once = schedule.get("type").and_then(|v| v.as_str()) == Some("once");
-    let next_clause = if once {
-        "enabled = 0, next_run = null".to_string()
+    let mut sets = vec![format!("last_run = {}", sql_text(&now_text))];
+    sets.push(format!("last_error = {}", sql_text(&error)));
+    if !error.is_empty() && retries > retry_count {
+        sets.push(format!("retry_count = {}", retry_count + 1));
+        sets.push("last_status = 'retrying'".to_string());
+        let next = now + Duration::seconds(retry_delay.max(1));
+        sets.push(format!("next_run = {}", sql_text(&db_time(next))));
     } else {
-        let next = compute_next(schedule, now, task_tz);
-        format!("next_run = {}", sql_text(&db_time(next)))
-    };
+        sets.push(format!(
+            "last_status = '{}'",
+            if error.is_empty() { "done" } else { "error" }
+        ));
+        sets.push("retry_count = 0".to_string());
+        if once && error.is_empty() {
+            sets.push("enabled = 0".to_string());
+            sets.push("next_run = null".to_string());
+        } else if !manual {
+            let next = compute_next(schedule, now, task_tz);
+            sets.push(format!("next_run = {}", sql_text(&db_time(next))));
+        }
+    }
+    sets.push(format!("updated_at = {}", sql_text(&now_text)));
     let task_sql = format!(
-        "update schedule_tasks set last_run = {}, last_error = '', last_status = 'done', retry_count = 0, {next_clause}, updated_at = {} where id = {}",
-        sql_text(&now_text),
-        sql_text(&now_text),
+        "update schedule_tasks set {} where id = {}",
+        sets.join(", "),
         sql_text(id)
     );
     let _ = store.execute(&task_sql).await;
     audit(
         store,
         "schedule.run",
-        serde_json::json!({"task_id": id, "ok": true, "manual": true}),
+        serde_json::json!({"task_id": id, "ok": error.is_empty(), "manual": manual}),
     )
     .await;
-    format!("Ran `{name}`: ok")
+    if error.is_empty() {
+        Ok(output.to_string())
+    } else {
+        Err(error)
+    }
 }
 
 #[cfg(test)]
@@ -1351,5 +1505,171 @@ mod tests {
         let next = compute_next(&p.schedule, now, &p.timezone);
         // 10:00 UTC is 15:30 in Kolkata, so the next 09:00 local time is tomorrow.
         assert_eq!(next.to_rfc3339(), "2026-12-31T03:30:00+00:00");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_task(
+        store: &loop_storage::Store,
+        id: &str,
+        kind: &str,
+        prompt: &str,
+        schedule: &str,
+        approved: bool,
+        retries: i64,
+        retry_delay_s: i64,
+        next_offset_s: i64,
+    ) {
+        let created = db_time(Utc::now());
+        let next_run = db_time(Utc::now() + Duration::seconds(next_offset_s));
+        let sql = format!(
+            "insert into schedule_tasks (id, name, kind, prompt, schedule, params, timezone, enabled, paused, \
+             requires_approval, approved, retries, retry_delay_s, retry_count, next_run, last_run, last_status, \
+             last_error, created_at, updated_at) values ({}, {}, {}, {}, {}, '{{}}', 'UTC', 1, 0, {}, {}, {}, {}, 0, {}, null, '', '', {}, {})",
+            sql_text(id),
+            sql_text(id),
+            sql_text(kind),
+            sql_text(prompt),
+            sql_text(schedule),
+            if approved { 0 } else { 1 },
+            if approved { 1 } else { 0 },
+            retries,
+            retry_delay_s,
+            sql_text(&next_run),
+            sql_text(&created),
+            sql_text(&created),
+        );
+        store.execute(&sql).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn due_tasks_run_only_approved_due_tasks() {
+        let store = loop_storage::Store::open_for_tests().await.unwrap();
+        let interval = r#"{"type":"interval","minutes":30}"#;
+        insert_task(
+            &store,
+            "taskdue",
+            "reminder",
+            "check email",
+            interval,
+            true,
+            0,
+            0,
+            -3600,
+        )
+        .await;
+        insert_task(
+            &store,
+            "taskfuture",
+            "reminder",
+            "later",
+            interval,
+            true,
+            0,
+            0,
+            3600,
+        )
+        .await;
+        insert_task(
+            &store,
+            "taskunapproved",
+            "reminder",
+            "no",
+            interval,
+            false,
+            0,
+            0,
+            -3600,
+        )
+        .await;
+        let now = Utc::now();
+        let due = due_tasks(&store, now).await;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0][0], "taskdue");
+        let results = run_due(&store, now).await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1);
+        assert_eq!(results[0].2, "Reminder: check email");
+        let runs = store
+            .query_text("select task_id, status, output from schedule_runs")
+            .await
+            .unwrap();
+        assert_eq!(runs[0][0], "taskdue");
+        assert_eq!(runs[0][1], "done");
+        assert_eq!(runs[0][2], "Reminder: check email");
+        let task = store
+            .query_text("select last_status, next_run from schedule_tasks where id = 'taskdue'")
+            .await
+            .unwrap();
+        assert_eq!(task[0][0], "done");
+        let next = parse_db_time(&task[0][1]).unwrap();
+        assert!(next > now + Duration::minutes(29));
+        let audits = store
+            .query_text("select detail from audit_log where action = 'schedule.run'")
+            .await
+            .unwrap();
+        assert!(audits[0][0].contains("\"manual\":false"));
+    }
+
+    #[tokio::test]
+    async fn failed_task_retries_with_delay() {
+        let store = loop_storage::Store::open_for_tests().await.unwrap();
+        let interval = r#"{"type":"interval","minutes":30}"#;
+        insert_task(
+            &store,
+            "taskfail",
+            "unknownkind",
+            "x",
+            interval,
+            true,
+            2,
+            60,
+            -10,
+        )
+        .await;
+        let now = Utc::now();
+        let results = run_due(&store, now).await;
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].1);
+        assert!(results[0].2.contains("not ported"));
+        let runs = store
+            .query_text("select status, error from schedule_runs")
+            .await
+            .unwrap();
+        assert_eq!(runs[0][0], "error");
+        assert!(runs[0][1].contains("not ported"));
+        let task = store
+            .query_text("select last_status, retry_count, next_run from schedule_tasks where id = 'taskfail'")
+            .await
+            .unwrap();
+        assert_eq!(task[0][0], "retrying");
+        assert_eq!(task[0][1], "1");
+        let next = parse_db_time(&task[0][2]).unwrap();
+        assert!(next >= now + Duration::seconds(59));
+    }
+
+    #[tokio::test]
+    async fn once_task_disables_after_success() {
+        let store = loop_storage::Store::open_for_tests().await.unwrap();
+        insert_task(
+            &store,
+            "taskonce",
+            "reminder",
+            "one time",
+            r#"{"type":"once"}"#,
+            true,
+            0,
+            0,
+            -10,
+        )
+        .await;
+        let results = run_due(&store, Utc::now()).await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1);
+        let task = store
+            .query_text("select enabled, next_run from schedule_tasks where id = 'taskonce'")
+            .await
+            .unwrap();
+        assert_eq!(task[0][0], "0");
+        assert_eq!(task[0][1], "");
     }
 }
