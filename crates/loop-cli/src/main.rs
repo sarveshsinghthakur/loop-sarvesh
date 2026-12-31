@@ -28,6 +28,7 @@ mod browser;
 mod code;
 mod computer;
 mod connectors;
+mod desktop;
 mod image;
 mod mcp;
 mod plan;

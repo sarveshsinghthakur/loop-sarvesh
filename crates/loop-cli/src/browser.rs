@@ -32,6 +32,19 @@ const BROWSER_ACTIONS: [&str; 10] = [
     "fill_form",
 ];
 
+/// Desktop action types that use the native desktop driver.
+const DESKTOP_ACTIONS: [&str; 9] = [
+    "switch_window",
+    "focus_window",
+    "desktop_click",
+    "desktop_type",
+    "desktop_press",
+    "desktop_scroll",
+    "save_document",
+    "uia_invoke",
+    "uia_set_value",
+];
+
 /// One fabricated error message shared with the Python adapter.
 const DISABLED_MESSAGE: &str = "Computer-use is disabled. Enable it with `/computer on` in the CLI, or GUI → Computer → Local.";
 
@@ -1175,8 +1188,10 @@ pub async fn run(store: &Store, actions: &[Value], approved: bool) -> Result<Vec
     }
     for action in &normalized {
         let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
-        let supported =
-            kind == "open_app" || kind == "desktop_screenshot" || BROWSER_ACTIONS.contains(&kind);
+        let supported = kind == "open_app"
+            || kind == "desktop_screenshot"
+            || BROWSER_ACTIONS.contains(&kind)
+            || DESKTOP_ACTIONS.contains(&kind);
         if !supported {
             return Err(format!("Unsupported computer action: {kind}"));
         }
@@ -1210,7 +1225,7 @@ pub async fn run(store: &Store, actions: &[Value], approved: bool) -> Result<Vec
             let target = a.get("target").and_then(Value::as_str).unwrap_or("");
             is_browser_name(target)
         } else {
-            kind != "desktop_screenshot"
+            BROWSER_ACTIONS.contains(&kind)
         }
     });
     let mut session = if needs_browser {
@@ -1284,6 +1299,81 @@ pub async fn run(store: &Store, actions: &[Value], approved: bool) -> Result<Vec
             }
             continue;
         }
+        if DESKTOP_ACTIONS.contains(&kind) {
+            let target = action.get("target").and_then(Value::as_str).unwrap_or("");
+            let value = action.get("value").and_then(Value::as_str).unwrap_or("");
+            let description = action
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let outcome = match kind {
+                "switch_window" | "focus_window" => {
+                    crate::desktop::focus_window(if target.is_empty() { value } else { target })
+                        .map(|res| {
+                            with_fields(json!({"action": kind, "target": target, "ok": true}), &res)
+                        })
+                }
+                "desktop_click" => crate::desktop::parse_xy(target, value)
+                    .and_then(|(x, y)| {
+                        crate::desktop::click(
+                            x,
+                            y,
+                            description.to_ascii_lowercase().contains("double"),
+                            "left",
+                        )
+                    })
+                    .map(|res| {
+                        let mut out =
+                            with_fields(json!({"action": "desktop_click", "ok": true}), &res);
+                        out["verification"] = json!("click sent");
+                        out
+                    }),
+                "desktop_type" => crate::desktop::type_text(value).map(|res| {
+                    let mut out = with_fields(json!({"action": "desktop_type", "ok": true}), &res);
+                    out["verification"] = json!("text typed");
+                    out
+                }),
+                "desktop_press" => crate::desktop::press(value).map(|res| {
+                    let mut out = with_fields(json!({"action": "desktop_press", "ok": true}), &res);
+                    out["verification"] = json!("keys sent");
+                    out
+                }),
+                "desktop_scroll" => crate::desktop::parse_scroll_amount(value)
+                    .and_then(crate::desktop::scroll)
+                    .map(|res| with_fields(json!({"action": "desktop_scroll", "ok": true}), &res)),
+                "save_document" => crate::desktop::save_document(value)
+                    .map(|res| with_fields(json!({"action": "save_document", "ok": true}), &res)),
+                "uia_invoke" => {
+                    crate::desktop::uia_invoke(if target.is_empty() { value } else { target }).map(
+                        |res| {
+                            let mut out =
+                                with_fields(json!({"action": "uia_invoke", "ok": true}), &res);
+                            out["verification"] = json!("UI element invoked");
+                            out
+                        },
+                    )
+                }
+                "uia_set_value" => crate::desktop::uia_set_value(target, value).map(|res| {
+                    let mut out = with_fields(json!({"action": "uia_set_value", "ok": true}), &res);
+                    out["verification"] = json!("UI value set");
+                    out
+                }),
+                _ => Err(format!("Unsupported computer action: {kind}")),
+            };
+            match outcome {
+                Ok(result) => results.push(result),
+                Err(error) => {
+                    results.push(json!({
+                        "action": kind,
+                        "target": target,
+                        "ok": false,
+                        "error": error,
+                    }));
+                    break;
+                }
+            }
+            continue;
+        }
         let Some(browser) = session.as_mut() else {
             results.push(json!({
                 "action": kind,
@@ -1314,6 +1404,16 @@ pub async fn run(store: &Store, actions: &[Value], approved: bool) -> Result<Vec
         browser.close().await;
     }
     Ok(results)
+}
+
+/// Merge the fields of `extra` into `base`.
+fn with_fields(mut base: Value, extra: &Value) -> Value {
+    if let (Some(map), Some(extra_map)) = (base.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra_map {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    base
 }
 
 /// Run actions and turn a failed result into an error string.

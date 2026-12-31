@@ -278,7 +278,7 @@ fn find_profile<'a>(profiles: &'a [Profile], reference: &str) -> Option<&'a Prof
 
 // ------------------------------------------------------------ local runtime
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let exts: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT")
@@ -307,7 +307,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn powershell() -> Option<PathBuf> {
+pub(crate) fn powershell() -> Option<PathBuf> {
     if cfg!(windows) {
         find_in_path("powershell.exe").or_else(|| find_in_path("powershell"))
     } else {
@@ -352,7 +352,7 @@ fn path_allowed(path: &Path, folders: &[String]) -> bool {
     false
 }
 
-fn list_windows_raw() -> Result<Vec<(String, String, String)>, String> {
+pub(crate) fn list_windows_raw() -> Result<Vec<(String, String, String)>, String> {
     if let Some(ps) = powershell() {
         let output = Command::new(ps)
             .args(["-NoProfile", "-Command", WINDOWS_PS1])

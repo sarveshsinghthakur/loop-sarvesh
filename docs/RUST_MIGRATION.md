@@ -329,11 +329,10 @@ the vendor API, so they were not checked live either.
 Parts that still say "not ported" in the Rust CLI:
 - Running an approved plan needs the operator engine; `/plan show` and
   `/plan approve` are ported, but `/plan run` is not.
-- The browser runtime supports browser actions and `desktop_screenshot` (see
-  below). Desktop input actions (`desktop_click`, `desktop_type`,
-  `desktop_press`, `desktop_scroll`, `save_document`, `switch_window`,
-  `focus_window`, `uia_invoke`, `uia_set_value`) return "Unsupported computer
-  action".
+- The browser runtime and desktop actions (`switch_window`, `focus_window`,
+  `desktop_click`, `desktop_type`, `desktop_press`, `desktop_scroll`,
+  `save_document`, `uia_invoke`, `uia_set_value`, `desktop_screenshot`) are
+  ported (see below).
 - `/schedule` parses requests with the same rules as `nl.py` and computes the
   next run time in the named timezone. `/schedule run` and `/schedule tick`
   run `reminder` tasks, `report` tasks (a summary of the saved scan, finding,
@@ -358,7 +357,15 @@ Parts that still say "not ported" in the Rust CLI:
   protocol (`tokio-tungstenite`). Actions: navigate, search, click, type,
   press, scroll, wait, screenshot (saved to the data folder's `reports` folder),
   verify, `fill_form`, browser `open_app`, and `desktop_screenshot` (saved to
-  `reports`). `fill_form` fills visible form fields from the saved
+  `reports`). Desktop actions run through `crates/loop-cli/src/desktop.rs`:
+  `switch_window`/`focus_window`, `desktop_click` (`target` or `value` has
+  `x, y`; "double" in the description clicks twice), `desktop_type`,
+  `desktop_press`, `desktop_scroll`, `save_document` (opens Save As, types the
+  path under `reports` for relative paths, and reports whether the file
+  exists), `uia_invoke` and `uia_set_value` (Windows UI Automation). On
+  Windows this uses PowerShell Win32 `user32` calls and UI Automation, like
+  `backend/computer/desktop.py`; on Linux it uses `xdotool` and needs
+  `xdotool` installed. `fill_form` fills visible form fields from the saved
   `user_profile` setting with the same field matching as
   `backend/computer/profile.py`; it stops the run for manual review and never
   submits the form. It needs computer-use enabled; sensitive actions need
@@ -368,7 +375,11 @@ Parts that still say "not ported" in the Rust CLI:
   their actions. This was tested with a local page and headless Chrome
   (navigate, type, click navigation, wait, scroll, screenshot, verify,
   `fill_form`); live websites, `desktop_screenshot`, the visible-window mode
-  and a real browser `select` field were not checked.
+  and a real browser `select` field were not checked. For desktop actions,
+  key mapping, coordinate parsing, scroll parsing and the active-window query
+  on a real Windows session were checked; input injection (`desktop_click`,
+  `desktop_type`, `desktop_press`, `desktop_scroll`), UI Automation,
+  `save_document` and the Linux `xdotool` path were not checked live.
 - `/computer` reads and writes the shared `computer_permissions` setting,
   the saved profiles in `operator_profiles` and the shared `operator_context`
   setting. It lists visible windows, opens an approved URL or allowlisted app,
@@ -500,7 +511,7 @@ quarantine folder is refused.
 1. Open the chat screen in a real terminal, and fix what that run shows.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
-3. Port the remaining gaps: `/plan run` and desktop input/window actions.
+3. Port the remaining gap: `/plan run`.
 4. Add Loop-Dive as a small always-on-top window.
 
 The Python backend stays the running product until the Rust CLI and GUI pass
