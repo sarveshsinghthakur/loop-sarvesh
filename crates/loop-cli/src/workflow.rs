@@ -5,10 +5,9 @@
 //! Runs are saved in `workflow_runs` with a step log and the run context.
 //! Supported step types: agent, scan, condition, approval, output, notify,
 //! wait, desktop (through the local computer rules), file_review (the
-//! read-only review from `backend/operator/file_review.py`) and connector
-//! (through `crate::connectors` for the non-OAuth connectors). Browser steps
-//! fail with a clear message because the Python browser runtime is not ported
-//! yet.
+//! read-only review from `backend/operator/file_review.py`), connector
+//! (through `crate::connectors` for the non-OAuth connectors) and browser
+//! (through `crate::browser`, a local Chrome/Edge DevTools runtime).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
@@ -879,7 +878,19 @@ async fn run_step(
             if !approved {
                 return Err("Browser steps need approval".to_string());
             }
-            Err("browser steps need computer use; not ported to the Rust CLI yet".to_string())
+            let actions = step
+                .get("actions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if actions.is_empty() {
+                return Err("Browser step needs actions".to_string());
+            }
+            let results = crate::browser::run_checked(store, &actions, true).await?;
+            Ok(take_chars(
+                &json!({ "status": "completed", "results": results }).to_string(),
+                8000,
+            ))
         }
         "desktop" => {
             if !approved {
@@ -1402,7 +1413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_step_reports_not_ported() {
+    async fn browser_step_needs_computer_use() {
         let store = Store::open_for_tests().await.unwrap();
         let workflow_id = "wfbrowser000000000000000000001";
         insert_workflow(
@@ -1415,7 +1426,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(run["status"], "error");
-        assert!(run["error"].as_str().unwrap().contains("not ported"));
+        assert!(run["error"]
+            .as_str()
+            .unwrap()
+            .contains("Computer-use is disabled"));
         assert_eq!(run["log"][0]["status"], "error");
     }
 

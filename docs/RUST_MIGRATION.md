@@ -309,10 +309,10 @@ vault (`<connector>:<id>:tokens`) and refresh an expired token with the saved
 refresh token (`<connector>:<id>:tokens` holds the new token JSON). Google
 needs `client_id` in the account config and its client secret in the vault;
 Microsoft uses the account config `client_id` or `LOOP_MICROSOFT_CLIENT_ID`
-and `LOOP_MICROSOFT_CLIENT_SECRET` when no config or secret is set. A
-`browser` step still fails with a clear message. The actions and token
-refresh were tested against local mock servers; they were not tested against
-live vendor APIs.
+and `LOOP_MICROSOFT_CLIENT_SECRET` when no config or secret is set. Workflow
+`browser` steps and macro browser steps run through the Rust browser runtime.
+The actions and token refresh were tested against local mock servers; they
+were not tested against live vendor APIs.
 
 `/connectors` lists the accounts and MCP servers, and also supports
 `add <connector> <name> [config-json]`, `test <account>`, `run <account>
@@ -327,14 +327,12 @@ against live vendor APIs. The OAuth account tests call the token helper and
 the vendor API, so they were not checked live either.
 
 Parts that still say "not ported" in the Rust CLI:
-- `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition`,
-  `loop` and `open` steps. An `open` step uses the same local computer rules
-  as `/computer open` (local computer use must be on, and the run needs
-  `--approve`). A `browser` step needs the Python browser runtime; a macro with
-  one fails with that message and marks its task FAILED.
-- `/record save` writes a workflow row. `/record replay` needs the browser
-  engine and is not ported. A saved recording runs with `/workflow run` as far
-  as its `browser` step, which reports that it is not ported.
+- Running an approved plan needs the operator engine; `/plan show` and
+  `/plan approve` are ported, but `/plan run` is not.
+- The browser runtime supports browser actions (see below). Desktop actions
+  (`desktop_click`, `desktop_type`, `desktop_press`, `desktop_scroll`,
+  `save_document`, window focus and `fill_form`) return "Unsupported computer
+  action".
 - `/schedule` parses requests with the same rules as `nl.py` and computes the
   next run time in the named timezone. `/schedule run` and `/schedule tick`
   run `reminder` tasks, `report` tasks (a summary of the saved scan, finding,
@@ -353,6 +351,18 @@ Parts that still say "not ported" in the Rust CLI:
   `/schedule run` is a manual run: it does not move `next_run`. The loop was
   tested in the migration checks only by calling `run_due` in tests, not as a
   long-running process.
+- Browser runtime (`crates/loop-cli/src/browser.rs`): `/computer run`,
+  workflow `browser` steps, macro `browser` steps and `/record replay` start
+  an installed Chrome or Edge in a temporary profile over the DevTools
+  protocol (`tokio-tungstenite`). Actions: navigate, search, click, type,
+  press, scroll, wait, screenshot (saved to the data folder's `reports` folder),
+  verify, and browser `open_app`. It needs computer-use enabled; sensitive
+  actions need approval; navigation allows only public http(s) targets. Set
+  `LOOP_COMPUTER_HEADLESS=1` to hide the window and `LOOP_BROWSER_CHROME` to
+  pick a browser executable. Macro `browser` steps interpolate variables in
+  their actions. This was tested with a local page and headless Chrome
+  (navigate, type, click navigation, wait, scroll, screenshot, verify); live
+  websites and the visible-window mode were not checked.
 - `/computer` reads and writes the shared `computer_permissions` setting,
   the saved profiles in `operator_profiles` and the shared `operator_context`
   setting. It lists visible windows, opens an approved URL or allowlisted app,
@@ -360,8 +370,14 @@ Parts that still say "not ported" in the Rust CLI:
   `/computer plan <instruction>` builds the same browser actions as
   `PlaywrightAdapter.plan`: navigation, search, app open, desktop document
   creation, form fill, click/type/press, wait, scroll and a final screenshot.
-  Browser runs and browser control need the Python computer runtime; they are
-  not ported.
+  `/computer run` runs the plan through the browser runtime.
+- `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition`,
+  `loop`, `open` and `browser` steps. An `open` step uses the same local
+  computer rules as `/computer open` (local computer use must be on, and the
+  run needs `--approve`). A `browser` step uses the browser runtime.
+- `/record save` writes a workflow row with a `browser` step, and
+  `/record replay` replays recorded browser actions through the browser
+  runtime (redacted input is refused with approval).
 - `/plan <objective>` builds the plan with the same deterministic rules as
   `planner.py` and writes the `operator_tasks`, `operator_task_events` and
   `operator_notifications` rows. `/plan show` and `/plan approve` mark steps
@@ -478,8 +494,8 @@ quarantine folder is refused.
 1. Open the chat screen in a real terminal, and fix what that run shows.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
-3. Port the subcommands that still say "not ported", as their backends
-   arrive (record replay, browser workflow steps).
+3. Port the remaining gaps: `/plan run`, desktop computer actions and
+   `fill_form`.
 4. Add Loop-Dive as a small always-on-top window.
 
 The Python backend stays the running product until the Rust CLI and GUI pass

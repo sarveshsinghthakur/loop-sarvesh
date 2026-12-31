@@ -24,6 +24,7 @@ use std::io::{stdout, Write};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
+mod browser;
 mod code;
 mod computer;
 mod connectors;
@@ -2739,6 +2740,32 @@ fn macro_interpolate(
     Ok(out)
 }
 
+fn macro_interpolate_value(
+    value: &serde_json::Value,
+    context: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    match value {
+        serde_json::Value::String(text) => {
+            Ok(serde_json::Value::String(macro_interpolate(text, context)?))
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(macro_interpolate_value(item, context)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                out.insert(key.clone(), macro_interpolate_value(item, context)?);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
 async fn run_macro_steps(
     store: &Store,
     steps: &[serde_json::Value],
@@ -2759,9 +2786,24 @@ async fn run_macro_steps(
                 outputs.push(value);
             }
             "browser" => {
-                return Err(
-                    "browser steps need computer use; not ported to the Rust CLI yet".to_string(),
-                );
+                let raw_actions = step
+                    .get("actions")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if raw_actions.is_empty() {
+                    return Err("Browser steps need actions".to_string());
+                }
+                let mut actions = Vec::with_capacity(raw_actions.len());
+                for action in &raw_actions {
+                    actions.push(macro_interpolate_value(action, context)?);
+                }
+                let results = crate::browser::run_checked(store, &actions, approved).await?;
+                *last = format!("{} action(s) completed", results.len());
+                outputs.push(serde_json::json!({
+                    "status": "completed",
+                    "results": results,
+                }));
             }
             "wait" => {
                 let seconds = step
@@ -3547,7 +3589,52 @@ async fn record_command(args: &str) {
                     println!("{}", record_instruction(&record_actions(&events)));
                 }
                 "replay" => {
-                    println!("/record replay needs the browser engine; not ported to the Rust CLI yet. The Python app still has it. Saved recordings can be replayed there.");
+                    let actions = record_actions(&events);
+                    if actions.is_empty() {
+                        println!("This recording has no replayable actions");
+                        return;
+                    }
+                    let approved = raw.split_whitespace().any(|token| token == "--approve");
+                    if actions
+                        .iter()
+                        .any(|a| a.get("value").and_then(|v| v.as_str()) == Some("[redacted]"))
+                        && approved
+                    {
+                        println!("This recording contains redacted input. Replay it with the fields filled manually; LOOP will not type stored secrets.");
+                        return;
+                    }
+                    match crate::browser::run(&store, &actions, approved).await {
+                        Ok(results) => {
+                            let ok = results.len() == actions.len()
+                                && results.iter().all(|r| {
+                                    r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
+                                });
+                            let status = if ok { "completed" } else { "failed" };
+                            println!("Replay {status}: {} action(s).", results.len());
+                            for result in &results {
+                                let kind = result
+                                    .get("action")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("action");
+                                if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                    let mut line = format!("- {kind}: ok");
+                                    if let Some(path) =
+                                        result.get("path").and_then(|v| v.as_str())
+                                    {
+                                        line.push_str(&format!(" → {path}"));
+                                    }
+                                    println!("{line}");
+                                } else {
+                                    let error = result
+                                        .get("error")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("failed");
+                                    println!("- {kind}: {error}");
+                                }
+                            }
+                        }
+                        Err(error) => println!("{error}"),
+                    }
                 }
                 _ => {
                     // save
@@ -3621,7 +3708,7 @@ async fn record_command(args: &str) {
             }
         }
         other => println!(
-            "Unknown /record subcommand `{other}`. Try start, pause, resume, stop, add, save, list, show, script or instruction."
+            "Unknown /record subcommand `{other}`. Try start, pause, resume, stop, add, save, list, show, replay, script or instruction."
         ),
     }
 }

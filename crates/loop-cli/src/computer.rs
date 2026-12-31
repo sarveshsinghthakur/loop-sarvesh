@@ -1006,7 +1006,7 @@ async fn computer_plan(raw: &str, tokens: &[&str]) {
         println!("{}. {kind} · {detail} · {description}", i + 1);
     }
     println!();
-    println!("Run it in the Python app with `/computer run <same instruction> --approve`; browser execution is not ported to the Rust CLI yet.");
+    println!("Run it with `/computer run <same instruction> --approve`.");
 }
 
 // ------------------------------------------------------------------ command
@@ -1078,7 +1078,7 @@ pub async fn computer_command(args: &str) {
                 "- Window backend: {}",
                 if win.is_empty() { "not available" } else { &win }
             );
-            println!("- Browser automation: browser plans and runs need the Python computer runtime; not ported to Rust yet");
+            println!("- Browser automation: Chrome or Edge through the DevTools protocol (set LOOP_COMPUTER_HEADLESS=1 to hide the window)");
             println!();
             println!("Enable with `/computer on` (optionally followed by trusted sites) · add apps with `/computer app <name>` · allow screenshots with `/computer screenshots on`.");
         }
@@ -1315,7 +1315,38 @@ pub async fn computer_command(args: &str) {
             computer_plan(raw, &tokens).await;
         }
         "run" => {
-            println!("/computer run needs the Python browser runtime; not ported to the Rust CLI yet. The Python app still has it.");
+            let instruction = raw[tokens[0].len()..].replace("--approve", "");
+            let instruction = instruction.trim();
+            if instruction.is_empty() {
+                println!("Usage: `/computer run <instruction> --approve`");
+                return;
+            }
+            let approved = raw.split_whitespace().any(|token| token == "--approve");
+            let actions = plan_browser_actions(instruction);
+            match crate::browser::run(&store, &actions, approved).await {
+                Ok(results) => {
+                    for result in &results {
+                        let kind = result
+                            .get("action")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("action");
+                        if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            let mut line = format!("- {kind}: ok");
+                            if let Some(path) = result.get("path").and_then(|v| v.as_str()) {
+                                line.push_str(&format!(" → {path}"));
+                            }
+                            println!("{line}");
+                        } else {
+                            let error = result
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("failed");
+                            println!("- {kind}: {error}");
+                        }
+                    }
+                }
+                Err(error) => println!("{error}"),
+            }
         }
         other => println!(
             "Unknown /computer subcommand `{other}`. Try status, on, off, stop, url, app, folder, screenshots, permissions, applications, profiles, windows, open, screenshot, local, inspect, plan or run."
