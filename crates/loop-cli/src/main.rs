@@ -855,37 +855,7 @@ async fn slash(
         }
         "agent" => agent_command(&args).await,
         "theme" => theme_command(&args).await,
-        "connectors" => {
-            let Some(store) = read_db().await else {
-                println!("Could not open the database.");
-                return Ok(Slash::Keep);
-            };
-            let rows = store
-                .query_text("select name, connector_id, status, case when enabled then 'on' else 'off' end, coalesce(last_error,'') from connector_accounts order by name")
-                .await
-                .unwrap_or_default();
-            println!("Connector accounts  {}", rows.len());
-            print_rows(&rows, &["name", "connector", "status", "on", "last error"]);
-            let mcp = store
-                .get_setting("mcp_servers")
-                .await
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
-                .unwrap_or_default();
-            println!("MCP servers  {}", mcp.len());
-            for s in &mcp {
-                let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let transport = s.get("transport").and_then(|v| v.as_str()).unwrap_or("");
-                let on = if s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
-                    "on"
-                } else {
-                    "off"
-                };
-                println!("  {on:<3} {name}  {transport}");
-            }
-            println!("\nConnecting new accounts is not ported to Rust yet.");
-        }
+        "connectors" => connectors::connectors_command(&args).await,
         "tasks" => {
             let Some(store) = read_db().await else {
                 println!("Could not open the database.");

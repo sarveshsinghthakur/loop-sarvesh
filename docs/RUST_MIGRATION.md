@@ -287,14 +287,32 @@ the data folder's `uploads`, `tmp`, `quarantine`, `reports` folders or the
 saved `allowed_dirs` list). A run that stops at an approval step gets status
 `awaiting_approval`, and `/workflow resume <run>` continues from the next step.
 A `connector` step needs `--approve`, an `account_id` and an `action`. It runs
-the non-OAuth connectors in Rust: `local-fs` (`list_files`, inside the
-authorized directories), `custom-api` (`ping`, `request`; a non-GET request
-needs approval and the key comes from the vault), `ollama` (`list_models`,
-`chat`) and `openai-compatible` (`list_models`, `chat`). Each successful
-action writes a `connector_audit` row, and the secret is hidden from error
-text. Other connectors, and `browser` steps, fail with a clear message because
-their Python runtimes are not ported. The agent step call is not tested
-against a live provider in the migration checks.
+the connector actions ported to Rust: `local-fs` (`list_files`, inside the
+authorized directories), `custom-api` (`ping`, `request`), `ollama`
+(`list_models`, `chat`), `openai-compatible` (`list_models`, `chat`), `slack`
+(`list_channels`, `post_message`, `files_upload`), `discord`
+(`list_text_channels`, `send_message`, `files_upload`), `notion` (`query_db`,
+`create_page`, `update_page`), `github` (`get_user`, `list_repos`,
+`list_issues`, `create_issue`), `linear` (`list_issues`, `create_issue`),
+`jira` (`search_issues`, `get_issue`, `create_issue`) and `telegram`
+(`get_me`, `get_updates`, `send_message`). A write action needs approval.
+Each successful action writes a `connector_audit` row, and the secret is
+hidden from error text. OAuth connectors that need a token refresh (Google
+drive/calendar/sheets, Gmail, OneDrive, Outlook, Microsoft calendar, Teams)
+still need the Python connectors runtime; they and `browser` steps fail with
+a clear message. The agent step call is not tested against a live provider in
+the migration checks.
+
+`/connectors` lists the accounts and MCP servers, and also supports
+`add <connector> <name> [config-json]`, `test <account>`, `run <account>
+<action> [params-json] [--approve]`, `remove <account>` and `audit [account]`.
+`add` stores an `api_key`, `token` or `client_secret` field from the JSON
+config in the encrypted vault (`<connector>:<id>:secret`), not in the DB; the
+Rust vault writer uses the same Fernet file as the Python app and needs an
+existing vault master key. `test` saves `status` and `last_error` on the
+account. The connector calls were tested against local mock servers and the
+account test against `local-fs`; they were not tested against live vendor
+APIs.
 
 Parts that still say "not ported" in the Rust CLI:
 - `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition`,
