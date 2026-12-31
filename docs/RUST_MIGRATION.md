@@ -286,9 +286,15 @@ needs `--approve`) and `file_review` (read-only folder review ported from
 the data folder's `uploads`, `tmp`, `quarantine`, `reports` folders or the
 saved `allowed_dirs` list). A run that stops at an approval step gets status
 `awaiting_approval`, and `/workflow resume <run>` continues from the next step.
-`connector` and `browser` steps fail with a clear message because their Python
-runtimes are not ported. The agent step call is not tested against a live
-provider in the migration checks.
+A `connector` step needs `--approve`, an `account_id` and an `action`. It runs
+the non-OAuth connectors in Rust: `local-fs` (`list_files`, inside the
+authorized directories), `custom-api` (`ping`, `request`; a non-GET request
+needs approval and the key comes from the vault), `ollama` (`list_models`,
+`chat`) and `openai-compatible` (`list_models`, `chat`). Each successful
+action writes a `connector_audit` row, and the secret is hidden from error
+text. Other connectors, and `browser` steps, fail with a clear message because
+their Python runtimes are not ported. The agent step call is not tested
+against a live provider in the migration checks.
 
 Parts that still say "not ported" in the Rust CLI:
 - `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition`,

@@ -390,6 +390,8 @@ impl Store {
             "create table agent_profiles (id varchar(64) primary key, name varchar(200), instructions text, model varchar(200), enabled boolean)",
             "create table audit_log (id varchar(32) primary key, actor varchar(60), action varchar(200), detail json, created_at datetime)",
             "create table schedule_runs (id varchar(32) primary key, task_id varchar(32), status varchar(30), attempt integer, output text, error text, started_at datetime, finished_at datetime)",
+            "create table connector_accounts (id varchar(32) primary key, connector_id varchar(80), name varchar(200), config json, secret_ref varchar(120), status varchar(30), scopes json, enabled boolean, last_error text, created_at datetime, updated_at datetime)",
+            "create table connector_audit (id varchar(32) primary key, connector_id varchar(80), account_id varchar(32), action varchar(120), detail json, ok boolean, created_at datetime)",
         ] {
             sqlx::query(sql)
                 .execute(&pool)

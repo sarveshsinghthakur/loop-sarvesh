@@ -4,10 +4,11 @@
 //! `backend/commands.py`: list, show, create, delete, run, runs and resume.
 //! Runs are saved in `workflow_runs` with a step log and the run context.
 //! Supported step types: agent, scan, condition, approval, output, notify,
-//! wait, desktop (through the local computer rules) and file_review (the
-//! read-only review from `backend/operator/file_review.py`). Connector and
-//! browser steps fail with a clear message because their Python runtimes are
-//! not ported yet.
+//! wait, desktop (through the local computer rules), file_review (the
+//! read-only review from `backend/operator/file_review.py`) and connector
+//! (through `crate::connectors` for the non-OAuth connectors). Browser steps
+//! fail with a clear message because the Python browser runtime is not ported
+//! yet.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
@@ -858,8 +859,10 @@ async fn run_step(
             if account_id.is_empty() || action.is_empty() {
                 return Err("Connector step needs account_id and action".to_string());
             }
-            Err("connector steps need the Python connectors runtime; not ported to the Rust CLI yet"
-                .to_string())
+            let params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+            let result =
+                crate::connectors::execute(store, account_id, action, &params, true).await?;
+            Ok(take_chars(&result.to_string(), 8000))
         }
         "output" => {
             let label = step
@@ -973,7 +976,7 @@ async fn run_step(
 /// Resolve a folder against the same allowlist as `core/paths.resolve_safe_path`:
 /// the data folder's uploads, tmp, quarantine and reports folders plus the
 /// saved `allowed_dirs` setting.
-async fn resolve_safe_path(store: &Store, raw: &str) -> Result<PathBuf, String> {
+pub(crate) async fn resolve_safe_path(store: &Store, raw: &str) -> Result<PathBuf, String> {
     let raw = if raw.trim().is_empty() {
         "."
     } else {
@@ -1474,6 +1477,54 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("outside the authorized directories"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn connector_step_runs_local_fs() {
+        let store = Store::open_for_tests().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("loop-wf-connector-{}", new_hex_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report.txt"), "data").unwrap();
+        store
+            .set_setting(
+                "allowed_dirs",
+                &json!([dir.display().to_string()]).to_string(),
+            )
+            .await
+            .unwrap();
+        let now = db_now();
+        let account = format!(
+            "insert into connector_accounts (id, connector_id, name, config, secret_ref, status, scopes, enabled, last_error, created_at, updated_at) \
+             values ('accwflocal', 'local-fs', 'Local', '{{}}', '', 'connected', '[]', 1, '', {}, {})",
+            sql_text(&now),
+            sql_text(&now),
+        );
+        store.execute(&account).await.unwrap();
+        let workflow_id = "wfconnector0000000000000000001";
+        insert_workflow(
+            &store,
+            workflow_id,
+            json!([{
+                "type": "connector",
+                "account_id": "accwflocal",
+                "action": "list_files",
+                "params": {"path": dir.display().to_string()},
+            }]),
+        )
+        .await;
+        let run = run_by_id(&store, Path::new("."), workflow_id, "cli", true)
+            .await
+            .unwrap();
+        assert_eq!(run["status"], "done", "{}", run["error"]);
+        let output = run["output"]["context"]["last_output"].as_str().unwrap();
+        assert!(output.contains("report.txt"), "{output}");
+        let audits = store
+            .query_text("select connector_id, action, ok from connector_audit")
+            .await
+            .unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0], vec!["local-fs", "list_files", "1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -26,6 +26,7 @@ use tracing_subscriber::EnvFilter;
 
 mod code;
 mod computer;
+mod connectors;
 mod image;
 mod mcp;
 mod plan;
