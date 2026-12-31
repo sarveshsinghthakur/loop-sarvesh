@@ -12,7 +12,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.1.0"
 
 
 def _parse_bool(value: object) -> bool:

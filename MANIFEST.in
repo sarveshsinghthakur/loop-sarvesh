@@ -1,3 +1,7 @@
 include README.md
 include LICENSE
 recursive-include frontend/out *
+recursive-include crates *
+include Cargo.toml
+include Cargo.lock
+include docs/RUST_MIGRATION.md

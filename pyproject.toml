@@ -1,7 +1,7 @@
 [project]
 name = "loop-sarvesh"
-version = "1.0.3"
-description = "LOOP — Autonomous AI Agent Platform with AI provider management, a layered malware/vulnerability scanner, safe remediation, connectors, and a local GUI."
+version = "1.1.0"
+description = "LOOP — Autonomous AI Agent Platform with AI provider management, a layered malware/vulnerability scanner, safe remediation, connectors, a local GUI, and a Rust migration workspace."
 requires-python = ">=3.12"
 readme = "README.md"
 license = { text = "MIT" }

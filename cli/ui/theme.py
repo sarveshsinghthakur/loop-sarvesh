@@ -13,7 +13,7 @@ from textual.theme import Theme
 try:
     from backend.core.config import APP_VERSION as VERSION
 except Exception:  # noqa: BLE001
-    VERSION = "1.0.3"
+    VERSION = "1.1.0"
 
 DARK = Theme(
     name="loop-dark",

@@ -69,6 +69,27 @@ Override it with `LOOP_DATA_DIR`. The SQLite database, uploads, quarantine,
 reports, logs, and the encrypted vault all live there — never in the source
 tree.
 
+### Rust workspace (in progress)
+
+The source package also includes the Rust migration workspace in `crates/`.
+Install Rust from https://rustup.rs, then build it from the source folder:
+
+```bash
+cargo build --release
+```
+
+This makes these programs in `target/release`:
+
+- `loop-rs` — Rust command-line client: database doctor, chat screen
+  (`loop-rs ui`), providers, tools, downloads, security scan and quarantine,
+  verifier, and agent runs.
+- `loop-gui` — native desktop window. It is not the web interface.
+- `loop-dive` — small floating window.
+
+The Python `loop` command, `loop --gui` and `loop serve` are still the default
+product. The Rust programs do not replace them yet. See
+[`docs/RUST_MIGRATION.md`](docs/RUST_MIGRATION.md).
+
 ---
 
 ## What works
@@ -533,6 +554,17 @@ See [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md). Common ones:
 See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Changelog
+
+### v1.1.0
+
+- The source package now includes the Rust migration workspace (`crates/`,
+  `Cargo.toml`, `Cargo.lock`). It holds the `loop-rs` CLI, the `loop-gui`
+  desktop window, the `loop-dive` floating window, the chat screen, providers,
+  storage, tools, security scan, verifier and agent crates. Build it with
+  `cargo build --release`.
+- The Python `loop` command, `loop --gui` and `loop serve` are unchanged and
+  stay the default product.
+- The CLI and API version now reads 1.1.0.
 
 ### v1.0.3
 
