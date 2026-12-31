@@ -388,6 +388,7 @@ impl Store {
             "create table operator_notifications (id varchar(32) primary key, kind varchar(40), title varchar(300), body text, level varchar(20), source varchar(80), read boolean, created_at datetime)",
             "create table schedule_tasks (id varchar(32) primary key, name varchar(300), kind varchar(40), prompt text, schedule json, params json, timezone varchar(80), enabled boolean, paused boolean, requires_approval boolean, approved boolean, retries integer, retry_delay_s integer, retry_count integer, next_run datetime, last_run datetime, last_status varchar(40), last_error text, created_at datetime, updated_at datetime)",
             "create table agent_profiles (id varchar(64) primary key, name varchar(200), instructions text, model varchar(200), enabled boolean)",
+            "create table audit_log (id varchar(32) primary key, actor varchar(60), action varchar(200), detail json, created_at datetime)",
         ] {
             sqlx::query(sql)
                 .execute(&pool)

@@ -3,17 +3,22 @@
 //! Ports `backend/workflows/service.py` and the workflow handlers in
 //! `backend/commands.py`: list, show, create, delete, run, runs and resume.
 //! Runs are saved in `workflow_runs` with a step log and the run context.
-//! Supported step types: agent, scan, condition, approval, output, notify and
-//! wait. Connector, browser, desktop and file_review steps fail with a clear
-//! message because their Python runtimes are not ported yet.
+//! Supported step types: agent, scan, condition, approval, output, notify,
+//! wait, desktop (through the local computer rules) and file_review (the
+//! read-only review from `backend/operator/file_review.py`). Connector and
+//! browser steps fail with a clear message because their Python runtimes are
+//! not ported yet.
 
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Utc;
 use loop_agent::Chat;
 use loop_storage::Store;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{db_now, new_hex_id, read_db, sql_text, write_db};
 
@@ -881,10 +886,9 @@ async fn run_step(
             if target.trim().is_empty() {
                 return Err("Desktop step needs a target".to_string());
             }
-            Err(
-                "desktop steps need the local computer runtime; not ported to the Rust CLI yet"
-                    .to_string(),
-            )
+            crate::computer::open_target(store, target, approved)
+                .await
+                .map(|result| result.to_string())
         }
         "notify" => {
             let title = take_chars(
@@ -933,9 +937,307 @@ async fn run_step(
             tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
             Ok("waited".to_string())
         }
-        "file_review" => Err("file_review steps are not ported to the Rust CLI yet".to_string()),
+        "file_review" => {
+            let path = step.get("path").and_then(Value::as_str).unwrap_or(".");
+            let report = file_review(store, path).await?;
+            let count = report
+                .get("file_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let duplicates = report
+                .get("duplicates")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let suggestions: Vec<String> = report
+                .get("suggestions")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let summary = format!(
+                "Files: {count} · duplicates: {duplicates} · suggestions: {}",
+                suggestions.join("; ")
+            );
+            Ok(take_chars(&summary, 8000))
+        }
         other => Err(format!("Unsupported step type: {other}")),
     }
+}
+
+/// Resolve a folder against the same allowlist as `core/paths.resolve_safe_path`:
+/// the data folder's uploads, tmp, quarantine and reports folders plus the
+/// saved `allowed_dirs` setting.
+async fn resolve_safe_path(store: &Store, raw: &str) -> Result<PathBuf, String> {
+    let raw = if raw.trim().is_empty() {
+        "."
+    } else {
+        raw.trim()
+    };
+    let mut path = PathBuf::from(raw);
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        if let Some(home) = home {
+            path = home.join(rest);
+        }
+    }
+    if !path.is_absolute() {
+        if let Ok(cwd) = std::env::current_dir() {
+            path = cwd.join(&path);
+        }
+    }
+    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let data = loop_core::LoopPaths::discover().root;
+    for name in ["uploads", "tmp", "quarantine", "reports"] {
+        roots.push(data.join(name));
+    }
+    if let Ok(Some(text)) = store.get_setting("allowed_dirs").await {
+        if let Ok(Value::Array(dirs)) = serde_json::from_str::<Value>(&text) {
+            for dir in dirs {
+                if let Some(dir) = dir.as_str().filter(|s| !s.trim().is_empty()) {
+                    roots.push(PathBuf::from(dir));
+                }
+            }
+        }
+    }
+    let inside = roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|root| resolved == root || resolved.starts_with(&root))
+            .unwrap_or(false)
+    });
+    if !inside {
+        return Err(format!(
+            "Path '{raw}' is outside the authorized directories. Add it under Settings → Filesystem permissions first."
+        ));
+    }
+    if !resolved.exists() {
+        return Err(format!("Path does not exist: {raw}"));
+    }
+    Ok(resolved)
+}
+
+fn file_category(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .unwrap_or_default();
+    match ext.as_str() {
+        ".py" | ".js" | ".ts" | ".tsx" | ".jsx" | ".go" | ".rs" | ".java" | ".c" | ".cpp"
+        | ".cs" | ".rb" | ".php" | ".sh" => "code",
+        ".md" | ".txt" | ".pdf" | ".docx" | ".doc" | ".rtf" | ".pptx" => "docs",
+        ".json" | ".csv" | ".xlsx" | ".xml" | ".yaml" | ".yml" | ".sql" | ".db" | ".sqlite" => {
+            "data"
+        }
+        ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".svg" | ".mp4" | ".mp3" | ".wav" => "media",
+        ".zip" | ".tar" | ".gz" | ".7z" | ".rar" => "archives",
+        _ => "other",
+    }
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn collect_review_files(dir: &Path, out: &mut Vec<PathBuf>, max: usize) {
+    if out.len() >= max {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= max {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if [
+            ".git",
+            "node_modules",
+            "__pycache__",
+            ".venv",
+            "venv",
+            "dist",
+            "build",
+        ]
+        .contains(&name.as_ref())
+        {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => collect_review_files(&path, out, max),
+            Ok(kind) if kind.is_file() => out.push(path),
+            _ => {}
+        }
+    }
+}
+
+/// Read-only folder review, ported from `FileReviewService.review`.
+async fn file_review(store: &Store, raw: &str) -> Result<Value, String> {
+    let root = resolve_safe_path(store, raw).await?;
+    if !root.is_dir() {
+        return Err("File review needs a folder".to_string());
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_review_files(&root, &mut files, 5000);
+
+    const HASH_LIMIT: u64 = 20 * 1024 * 1024;
+    let mut by_size: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    let mut by_hash: HashMap<String, Vec<String>> = HashMap::new();
+    let mut categories: BTreeMap<String, u64> = BTreeMap::new();
+    let mut total: u64 = 0;
+    let mut sized: Vec<(PathBuf, u64)> = Vec::new();
+    for file in &files {
+        let Ok(meta) = std::fs::metadata(file) else {
+            continue;
+        };
+        let size = meta.len();
+        total += size;
+        sized.push((file.clone(), size));
+        let name = file.display().to_string();
+        by_size.entry(size).or_default().push(name.clone());
+        *categories
+            .entry(file_category(file).to_string())
+            .or_insert(0) += 1;
+        if size > 0 && size <= HASH_LIMIT {
+            if let Ok(hash) = sha256_file(file) {
+                by_hash.entry(hash).or_default().push(name);
+            }
+        }
+    }
+
+    let same_size: Vec<&Vec<String>> = by_size.values().filter(|g| g.len() > 1).collect();
+    let duplicates: Vec<&Vec<String>> = by_hash.values().filter(|g| g.len() > 1).collect();
+    let mut duplicate_bytes: u64 = 0;
+    for group in &duplicates {
+        if let Ok(meta) = std::fs::metadata(&group[0]) {
+            duplicate_bytes += meta.len() * (group.len() as u64 - 1);
+        }
+    }
+    let mut large: Vec<(PathBuf, u64)> = sized
+        .iter()
+        .filter(|(_, size)| *size > 5 * 1024 * 1024)
+        .cloned()
+        .collect();
+    large.sort_by_key(|a| std::cmp::Reverse(a.1));
+    large.truncate(20);
+
+    let manifests: Vec<&str> = [
+        "package.json",
+        "pyproject.toml",
+        "requirements.txt",
+        "Cargo.toml",
+        "go.mod",
+        "pom.xml",
+    ]
+    .iter()
+    .copied()
+    .filter(|name| root.join(name).is_file())
+    .collect();
+    let mut issues: Vec<String> = Vec::new();
+    if root.join("package.json").is_file() {
+        match std::fs::read_to_string(root.join("package.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        {
+            Some(package) => {
+                let count = |key: &str| {
+                    package
+                        .get(key)
+                        .and_then(Value::as_object)
+                        .map(|deps| deps.len())
+                        .unwrap_or(0)
+                };
+                if count("dependencies") + count("devDependencies") > 0
+                    && !root.join("node_modules").is_dir()
+                {
+                    issues.push(
+                        "package.json lists dependencies but node_modules is missing. Run npm install."
+                            .to_string(),
+                    );
+                }
+            }
+            None => issues.push("package.json is not valid JSON.".to_string()),
+        }
+    }
+    if root.join("requirements.txt").is_file()
+        && ![".venv", "venv", "env"]
+            .iter()
+            .any(|dir| root.join(dir).is_dir())
+    {
+        issues.push(
+            "requirements.txt found but no local virtual environment folder is present."
+                .to_string(),
+        );
+    }
+    if manifests.is_empty() {
+        issues.push("No project manifest found. This may not be a project root.".to_string());
+    }
+
+    let mut suggestions: Vec<String> = Vec::new();
+    if !duplicates.is_empty() {
+        suggestions.push(format!(
+            "{} duplicate file group(s) found. Review them before removing anything.",
+            duplicates.len()
+        ));
+    }
+    if !large.is_empty() {
+        suggestions.push(format!(
+            "{} file(s) are larger than 5 MB. Move archives or media out of the source tree.",
+            large.len()
+        ));
+    }
+    suggestions.extend(issues.iter().cloned());
+    if suggestions.is_empty() {
+        suggestions.push("No obvious cleanup issue found. This is not a guarantee.".to_string());
+    }
+
+    crate::computer::audit(
+        store,
+        "operator",
+        "operator.file_review",
+        &json!({ "root": root.display().to_string(), "files": files.len() }),
+    )
+    .await;
+
+    Ok(json!({
+        "root": root.display().to_string(),
+        "file_count": files.len(),
+        "total_bytes": total,
+        "categories": categories,
+        "duplicates": duplicates.iter().take(50).map(|group| json!({"sha256": "", "files": group})).collect::<Vec<_>>(),
+        "same_size_groups": same_size.iter().take(50).collect::<Vec<_>>(),
+        "duplicate_bytes": duplicate_bytes,
+        "large_files": large.iter().map(|(path, size)| json!({"path": path.display().to_string(), "size": size})).collect::<Vec<_>>(),
+        "project": { "manifests": manifests, "issues": issues },
+        "suggestions": suggestions,
+        "read_only": true,
+        "checked_at": Utc::now().to_rfc3339(),
+    }))
 }
 
 /// Run one prompt on an agent profile through `loop-agent` and the active provider.
@@ -1112,5 +1414,86 @@ mod tests {
         assert_eq!(run["status"], "error");
         assert!(run["error"].as_str().unwrap().contains("not ported"));
         assert_eq!(run["log"][0]["status"], "error");
+    }
+
+    #[tokio::test]
+    async fn file_review_reports_duplicates() {
+        let store = Store::open_for_tests().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("loop-review-{}", new_hex_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "same bytes").unwrap();
+        std::fs::write(dir.join("b.txt"), "same bytes").unwrap();
+        std::fs::write(dir.join("notes.md"), "other").unwrap();
+        store
+            .set_setting(
+                "allowed_dirs",
+                &json!([dir.display().to_string()]).to_string(),
+            )
+            .await
+            .unwrap();
+        let workflow_id = "wfreview0000000000000000000001";
+        insert_workflow(
+            &store,
+            workflow_id,
+            json!([{"type": "file_review", "path": dir.display().to_string()}]),
+        )
+        .await;
+        let run = run_by_id(&store, Path::new("."), workflow_id, "cli", false)
+            .await
+            .unwrap();
+        assert_eq!(run["status"], "done");
+        let output = run["output"]["context"]["last_output"].as_str().unwrap();
+        assert!(output.contains("Files: 3"), "{output}");
+        assert!(output.contains("duplicates: 1"), "{output}");
+        assert!(output.contains("No project manifest found"), "{output}");
+        let audits = store
+            .query_text("select action from audit_log where action = 'operator.file_review'")
+            .await
+            .unwrap();
+        assert_eq!(audits.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_review_rejects_outside_folder() {
+        let store = Store::open_for_tests().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("loop-outside-{}", new_hex_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let workflow_id = "wfreview0000000000000000000002";
+        insert_workflow(
+            &store,
+            workflow_id,
+            json!([{"type": "file_review", "path": dir.display().to_string()}]),
+        )
+        .await;
+        let run = run_by_id(&store, Path::new("."), workflow_id, "cli", false)
+            .await
+            .unwrap();
+        assert_eq!(run["status"], "error");
+        assert!(run["error"]
+            .as_str()
+            .unwrap()
+            .contains("outside the authorized directories"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn desktop_step_needs_computer_use() {
+        let store = Store::open_for_tests().await.unwrap();
+        let workflow_id = "wfdesktop000000000000000000001";
+        insert_workflow(
+            &store,
+            workflow_id,
+            json!([{"type": "desktop", "target": "notepad"}]),
+        )
+        .await;
+        let run = run_by_id(&store, Path::new("."), workflow_id, "cli", true)
+            .await
+            .unwrap();
+        assert_eq!(run["status"], "error");
+        assert!(run["error"]
+            .as_str()
+            .unwrap()
+            .contains("Local computer use is off"));
     }
 }

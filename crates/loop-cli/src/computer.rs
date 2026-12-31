@@ -102,7 +102,12 @@ fn json_literal(value: &serde_json::Value) -> String {
     sql_text(&value.to_string())
 }
 
-async fn audit(store: &loop_storage::Store, actor: &str, action: &str, detail: &serde_json::Value) {
+pub(crate) async fn audit(
+    store: &loop_storage::Store,
+    actor: &str,
+    action: &str,
+    detail: &serde_json::Value,
+) {
     let sql = format!(
         "insert into audit_log (id, actor, action, detail, created_at) values ({}, {}, {}, {}, {})",
         sql_text(&new_hex_id()),

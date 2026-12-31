@@ -278,12 +278,17 @@ schedule trigger, creates or updates the matching `schedule_tasks` row.
 order and save the log, status, context and `next_index` in `workflow_runs`.
 Supported steps: `agent` (through `loop-agent` and the active provider),
 `scan` (the Rust security scan), `condition`, `approval`, `output`, `notify`
-(an `operator_notifications` row) and `wait`. A run that stops at an approval
-step gets status `awaiting_approval`, and `/workflow resume <run>` continues
-from the next step. `connector`, `browser`, `desktop` and `file_review` steps
-fail with a clear message because their Python runtimes are not ported. The
-agent step call is not tested against a live provider in the migration
-checks.
+(an `operator_notifications` row), `wait`, `desktop` (through the same local
+computer rules as `/computer open`: local computer use must be on, and the run
+needs `--approve`) and `file_review` (read-only folder review ported from
+`file_review.py`: duplicates, large files, categories, project checks and an
+`audit_log` row; the folder must be inside the authorized directories -
+the data folder's `uploads`, `tmp`, `quarantine`, `reports` folders or the
+saved `allowed_dirs` list). A run that stops at an approval step gets status
+`awaiting_approval`, and `/workflow resume <run>` continues from the next step.
+`connector` and `browser` steps fail with a clear message because their Python
+runtimes are not ported. The agent step call is not tested against a live
+provider in the migration checks.
 
 Parts that still say "not ported" in the Rust CLI:
 - `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition`,
