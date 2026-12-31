@@ -295,14 +295,24 @@ authorized directories), `custom-api` (`ping`, `request`), `ollama`
 (`list_text_channels`, `send_message`, `files_upload`), `notion` (`query_db`,
 `create_page`, `update_page`), `github` (`get_user`, `list_repos`,
 `list_issues`, `create_issue`), `linear` (`list_issues`, `create_issue`),
-`jira` (`search_issues`, `get_issue`, `create_issue`) and `telegram`
-(`get_me`, `get_updates`, `send_message`). A write action needs approval.
+`jira` (`search_issues`, `get_issue`, `create_issue`), `telegram`
+(`get_me`, `get_updates`, `send_message`), `google-drive` (`list_files`,
+`download_file`, `upload_copy`), `gmail` (`list_messages`, `get_message`,
+`send_message`), `google-calendar` (`list_events`, `create_event`),
+`google-sheets` (`get_values`, `append_row`), `onedrive` (`list_files`,
+`get_file`, `upload_file`), `outlook` (`list_messages`, `get_message`,
+`send_message`), `microsoft-calendar` (`list_events`, `create_event`) and
+`teams` (`list_chats`, `send_chat_message`). A write action needs approval.
 Each successful action writes a `connector_audit` row, and the secret is
-hidden from error text. OAuth connectors that need a token refresh (Google
-drive/calendar/sheets, Gmail, OneDrive, Outlook, Microsoft calendar, Teams)
-still need the Python connectors runtime; they and `browser` steps fail with
-a clear message. The agent step call is not tested against a live provider in
-the migration checks.
+hidden from error text. The OAuth connectors read access tokens from the
+vault (`<connector>:<id>:tokens`) and refresh an expired token with the saved
+refresh token (`<connector>:<id>:tokens` holds the new token JSON). Google
+needs `client_id` in the account config and its client secret in the vault;
+Microsoft uses the account config `client_id` or `LOOP_MICROSOFT_CLIENT_ID`
+and `LOOP_MICROSOFT_CLIENT_SECRET` when no config or secret is set. A
+`browser` step still fails with a clear message. The actions and token
+refresh were tested against local mock servers; they were not tested against
+live vendor APIs.
 
 `/connectors` lists the accounts and MCP servers, and also supports
 `add <connector> <name> [config-json]`, `test <account>`, `run <account>
@@ -311,9 +321,10 @@ the migration checks.
 config in the encrypted vault (`<connector>:<id>:secret`), not in the DB; the
 Rust vault writer uses the same Fernet file as the Python app and needs an
 existing vault master key. `test` saves `status` and `last_error` on the
-account. The connector calls were tested against local mock servers and the
-account test against `local-fs`; they were not tested against live vendor
-APIs.
+account. The connector calls and token refresh were tested against local mock
+servers, and the account test against `local-fs`; they were not tested
+against live vendor APIs. The OAuth account tests call the token helper and
+the vendor API, so they were not checked live either.
 
 Parts that still say "not ported" in the Rust CLI:
 - `/macro run` runs `notify`, `output`, `wait`, `approval`, `condition`,

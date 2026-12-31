@@ -1,17 +1,16 @@
 //! Connector actions for the Rust CLI.
 //!
-//! Ports the parts of `backend/connectors/manager.py` and the connectors that
-//! do not need an OAuth sign-in: `local-fs` (list_files), `custom-api`
-//! (ping, request), `ollama` (list_models, chat) and `openai-compatible`
-//! (list_models, chat). Every successful action writes a `connector_audit`
-//! row, like `BaseConnector.audit` in Python. Other connectors still need the
-//! Python connectors runtime.
+//! Ports `backend/connectors/manager.py`, `google.py`, `extra.py`, `microsoft.py`,
+//! `slack.py`, `discord.py`, `notion.py` and the other connector classes. The
+//! OAuth connectors read access tokens from the encrypted vault and refresh an
+//! expired token when a refresh token is present. Every successful action
+//! writes a `connector_audit` row, like `BaseConnector.audit` in Python.
 
 use base64::Engine as _;
 use loop_core::LoopPaths;
 use loop_storage::Store;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::vault::Vault;
@@ -68,6 +67,14 @@ pub(crate) async fn execute_with_vault(
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
 
+    let oauth = OAuthCtx {
+        vault,
+        connector_id: &connector_id,
+        account_id,
+        config: &config,
+        secret: &secret,
+        tokens_text: &tokens_text,
+    };
     let outcome = match connector_id.as_str() {
         "local-fs" => local_fs(store, action, params).await,
         "custom-api" => custom_api(&config, &secret, action, params, approved).await,
@@ -80,6 +87,16 @@ pub(crate) async fn execute_with_vault(
         "linear" => linear(&secret, action, params, approved).await,
         "jira" => jira(&config, &secret, action, params, approved).await,
         "telegram" => telegram(&secret, action, params, approved).await,
+        "google-drive" => google_drive_action(&oauth, action, params, approved).await,
+        "gmail" => gmail_action(&oauth, action, params, approved).await,
+        "google-calendar" => google_calendar_action(&oauth, action, params, approved).await,
+        "google-sheets" => google_sheets_action(&oauth, action, params, approved).await,
+        "onedrive" => onedrive_action(&oauth, action, params, approved).await,
+        "outlook" => outlook_action(&oauth, action, params, approved).await,
+        "microsoft-calendar" => {
+            microsoft_calendar_action(&oauth, action, params, approved).await
+        }
+        "teams" => teams_action(&oauth, action, params, approved).await,
         other => Err(format!(
             "Connector '{other}' needs the Python connectors runtime; not ported to the Rust CLI yet"
         )),
@@ -1859,6 +1876,1515 @@ async fn telegram_test(base: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- oauth
+const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
+const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
+const GMAIL_API: &str = "https://gmail.googleapis.com/gmail/v1";
+const CALENDAR_API: &str = "https://www.googleapis.com/calendar/v3";
+const SHEETS_API: &str = "https://sheets.googleapis.com/v4/spreadsheets";
+const MS_TOKEN_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+const GRAPH_API: &str = "https://graph.microsoft.com/v1.0";
+
+fn unix_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn token_number(tokens: &Value, key: &str, default: f64) -> f64 {
+    match tokens.get(key) {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
+        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn redirect_port(config: &Value) -> u16 {
+    match config.get("port") {
+        Some(Value::Number(n)) => n.as_u64().filter(|p| *p > 0).map(|p| p as u16),
+        Some(Value::String(s)) => s.trim().parse::<u16>().ok().filter(|p| *p > 0),
+        _ => None,
+    }
+    .or_else(|| {
+        std::env::var("LOOP_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|p| *p > 0)
+    })
+    .unwrap_or(8765)
+}
+
+struct OAuthCtx<'a> {
+    vault: Option<&'a Vault>,
+    connector_id: &'a str,
+    account_id: &'a str,
+    config: &'a Value,
+    secret: &'a str,
+    tokens_text: &'a str,
+}
+
+impl OAuthCtx<'_> {
+    async fn google_token(&self) -> Result<String, String> {
+        let client_id = config_str(self.config, "client_id");
+        if client_id.is_empty() || self.secret.is_empty() {
+            return Err(format!(
+                "{} client_id/client_secret not set.",
+                self.connector_id
+            ));
+        }
+        if self.tokens_text.trim().is_empty() {
+            return Err("Google account not connected.".to_string());
+        }
+        let tokens: Value = serde_json::from_str(self.tokens_text)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| {
+                "Stored Google tokens are corrupt; reconnect the account.".to_string()
+            })?;
+        if unix_secs() < token_number(&tokens, "expires_at", 0.0) {
+            let access = token_field(&tokens, "access_token");
+            if access.is_empty() {
+                return Err("Stored Google tokens are corrupt; reconnect the account.".to_string());
+            }
+            return Ok(access);
+        }
+        let refresh = token_field(&tokens, "refresh_token");
+        if refresh.is_empty() {
+            return Err("Google session expired and no refresh token; reconnect.".to_string());
+        }
+        let client = http_client(30)?;
+        let fresh =
+            google_refresh(&client, GOOGLE_TOKEN_URL, client_id, self.secret, &refresh).await?;
+        if let Some(vault) = self.vault {
+            let key = format!("{}:{}:tokens", self.connector_id, self.account_id);
+            vault.save(&key, &fresh.to_string())?;
+        }
+        let access = token_field(&fresh, "access_token");
+        if access.is_empty() {
+            return Err("Google token refresh returned no access token.".to_string());
+        }
+        Ok(access)
+    }
+
+    async fn microsoft_token(&self) -> Result<String, String> {
+        if self.tokens_text.trim().is_empty() {
+            return Err(
+                "Microsoft account not connected. Use Continue with Microsoft.".to_string(),
+            );
+        }
+        let tokens: Value = serde_json::from_str(self.tokens_text)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| {
+                "Stored Microsoft tokens are corrupt; reconnect the account.".to_string()
+            })?;
+        if unix_secs() < token_number(&tokens, "expires_at", 0.0) {
+            let access = token_field(&tokens, "access_token");
+            if access.is_empty() {
+                return Err(
+                    "Stored Microsoft tokens are corrupt; reconnect the account.".to_string(),
+                );
+            }
+            return Ok(access);
+        }
+        let refresh = token_field(&tokens, "refresh_token");
+        if refresh.is_empty() {
+            return Err("Microsoft session expired; reconnect the account.".to_string());
+        }
+        let client_id = {
+            let value = config_str(self.config, "client_id");
+            if value.is_empty() {
+                std::env::var("LOOP_MICROSOFT_CLIENT_ID").unwrap_or_default()
+            } else {
+                value.to_string()
+            }
+        };
+        let client_secret = if self.secret.is_empty() {
+            std::env::var("LOOP_MICROSOFT_CLIENT_SECRET").unwrap_or_default()
+        } else {
+            self.secret.to_string()
+        };
+        let redirect_uri = format!(
+            "http://127.0.0.1:{}/api/connectors/microsoft/callback",
+            redirect_port(self.config)
+        );
+        let client = http_client(30)?;
+        let fresh = microsoft_refresh(
+            &client,
+            MS_TOKEN_URL,
+            &client_id,
+            &client_secret,
+            &refresh,
+            &redirect_uri,
+        )
+        .await?;
+        if let Some(vault) = self.vault {
+            let key = format!("{}:{}:tokens", self.connector_id, self.account_id);
+            vault.save(&key, &fresh.to_string())?;
+        }
+        let access = token_field(&fresh, "access_token");
+        if access.is_empty() {
+            return Err("Microsoft token refresh returned no access token.".to_string());
+        }
+        Ok(access)
+    }
+}
+
+async fn google_refresh(
+    client: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Result<Value, String> {
+    let body = format!(
+        "refresh_token={}&client_id={}&client_secret={}&grant_type=refresh_token",
+        encode_path(refresh_token),
+        encode_path(client_id),
+        encode_path(client_secret)
+    );
+    let response = client
+        .post(token_url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Google token refresh failed: {e}"))?;
+    let (status, mut data, text) = read_json(response).await;
+    if status != 200 {
+        return Err(format!(
+            "Google token refresh failed ({status}): {}",
+            take_chars(&text, 200)
+        ));
+    }
+    if !data.is_object() {
+        return Err(format!(
+            "Google token refresh returned an unexpected response: {}",
+            take_chars(&text, 200)
+        ));
+    }
+    if token_field(&data, "refresh_token").is_empty() {
+        data["refresh_token"] = json!(refresh_token);
+    }
+    let expires_in = token_number(&data, "expires_in", 3600.0);
+    data["expires_at"] = json!(unix_secs() + expires_in - 60.0);
+    Ok(data)
+}
+
+async fn microsoft_refresh(
+    client: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+    redirect_uri: &str,
+) -> Result<Value, String> {
+    let mut body = format!(
+        "client_id={}&grant_type=refresh_token&refresh_token={}&redirect_uri={}",
+        encode_path(client_id),
+        encode_path(refresh_token),
+        encode_path(redirect_uri)
+    );
+    if !client_secret.is_empty() {
+        body.push_str(&format!("&client_secret={}", encode_path(client_secret)));
+    }
+    let response = client
+        .post(token_url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Microsoft token refresh failed: {e}"))?;
+    let (status, mut data, text) = read_json(response).await;
+    if status != 200 {
+        return Err(format!(
+            "Microsoft token refresh failed ({status}): {}",
+            take_chars(&text, 200)
+        ));
+    }
+    if !data.is_object() {
+        return Err(format!(
+            "Microsoft token refresh returned an unexpected response: {}",
+            take_chars(&text, 200)
+        ));
+    }
+    if token_field(&data, "refresh_token").is_empty() {
+        data["refresh_token"] = json!(refresh_token);
+    }
+    let expires_in = token_number(&data, "expires_in", 3600.0);
+    data["expires_at"] = json!(unix_secs() + expires_in - 60.0);
+    Ok(data)
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+fn max_file_size_bytes() -> u64 {
+    std::env::var("LOOP_MAX_FILE_SIZE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(200)
+        * 1024
+        * 1024
+}
+
+// ------------------------------------------------------------ google drive
+async fn google_drive_action(
+    ctx: &OAuthCtx<'_>,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let token = ctx.google_token().await?;
+    let temp_dir = LoopPaths::discover().root.join("tmp");
+    google_drive_with_base(
+        DRIVE_API, UPLOAD_API, &token, action, params, approved, &temp_dir,
+    )
+    .await
+}
+
+async fn google_drive_with_base(
+    drive_base: &str,
+    upload_base: &str,
+    token: &str,
+    action: &str,
+    params: &Value,
+    approved: bool,
+    temp_dir: &Path,
+) -> Result<(Value, Value), String> {
+    let client = http_client(60)?;
+    match action {
+        "list_files" => {
+            let folder_id = param_str(params, "folder_id");
+            let page_size = int_param(params, "page_size", 100);
+            let mut q_parts = vec!["trashed = false".to_string()];
+            if !folder_id.is_empty() {
+                q_parts.push(format!("'{folder_id}' in parents"));
+            }
+            let q = q_parts.join(" and ");
+            let mut files: Vec<Value> = Vec::new();
+            let mut page_token = String::new();
+            loop {
+                let mut query = vec![
+                    ("q".to_string(), q.clone()),
+                    ("pageSize".to_string(), page_size.to_string()),
+                    (
+                        "fields".to_string(),
+                        "files(id,name,mimeType,size,modifiedTime,parents),nextPageToken"
+                            .to_string(),
+                    ),
+                    ("supportsAllDrives".to_string(), "true".to_string()),
+                    ("includeItemsFromAllDrives".to_string(), "true".to_string()),
+                ];
+                if !page_token.is_empty() {
+                    query.push(("pageToken".to_string(), page_token.clone()));
+                }
+                let response = client
+                    .get(format!("{drive_base}/files"))
+                    .query(&query)
+                    .header("Authorization", bearer(token))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Drive list failed: {e}"))?;
+                let (status, data, text) = read_json(response).await;
+                if status != 200 {
+                    return Err(format!(
+                        "Drive list failed ({status}): {}",
+                        take_chars(&text, 200)
+                    ));
+                }
+                if let Some(items) = data.get("files").and_then(Value::as_array) {
+                    files.extend(items.iter().cloned());
+                }
+                page_token = data
+                    .get("nextPageToken")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if page_token.is_empty() || files.len() >= 1000 {
+                    break;
+                }
+            }
+            let count = files.len();
+            Ok((json!({"files": files}), json!({"count": count})))
+        }
+        "download_file" => {
+            use futures_util::StreamExt;
+            use std::io::Write as _;
+            let file_id = param_str(params, "file_id");
+            if file_id.is_empty() {
+                return Err("file_id is required".to_string());
+            }
+            std::fs::create_dir_all(temp_dir)
+                .map_err(|e| format!("Could not create the temp folder: {e}"))?;
+            let dest = temp_dir.join(format!(
+                "drive_{file_id}_{}",
+                chrono::Utc::now().timestamp()
+            ));
+            let max_bytes = max_file_size_bytes();
+            let response = client
+                .get(format!("{drive_base}/files/{}", encode_path(file_id)))
+                .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+                .header("Authorization", bearer(token))
+                .send()
+                .await
+                .map_err(|e| format!("Drive download failed: {e}"))?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                return Err(format!("Drive download failed ({status})"));
+            }
+            let mut file = std::fs::File::create(&dest)
+                .map_err(|e| format!("Could not write `{}`: {e}", dest.display()))?;
+            let mut stream = response.bytes_stream();
+            let mut written: u64 = 0;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| format!("Drive download failed: {e}"))?;
+                written += chunk.len() as u64;
+                if written > max_bytes {
+                    drop(file);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(format!("File exceeds size limit ({max_bytes} bytes)"));
+                }
+                file.write_all(&chunk)
+                    .map_err(|e| format!("Could not write `{}`: {e}", dest.display()))?;
+            }
+            Ok((
+                json!({"local_path": dest.display().to_string(), "bytes": written}),
+                json!({"file_id": file_id, "bytes": written}),
+            ))
+        }
+        "upload_copy" => {
+            if !approved {
+                return Err("Uploading to Google Drive requires explicit approval.".to_string());
+            }
+            let local_path = param_str(params, "local_path");
+            let name = param_str(params, "name");
+            if local_path.is_empty() || name.is_empty() {
+                return Err("local_path and name are required".to_string());
+            }
+            let content = std::fs::read(local_path)
+                .map_err(|e| format!("Could not read `{local_path}`: {e}"))?;
+            let mut metadata = serde_json::Map::new();
+            metadata.insert("name".to_string(), json!(name));
+            let folder_id = param_str(params, "folder_id");
+            if !folder_id.is_empty() {
+                metadata.insert("parents".to_string(), json!([folder_id]));
+            }
+            let boundary = uuid::Uuid::new_v4().simple().to_string();
+            let mut body: Vec<u8> = Vec::new();
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(Value::Object(metadata).to_string().as_bytes());
+            body.extend_from_slice(
+                format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(&content);
+            body.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());
+            let response = client
+                .post(format!("{upload_base}/files"))
+                .query(&[
+                    ("uploadType", "multipart"),
+                    ("fields", "id,name,mimeType,size"),
+                    ("supportsAllDrives", "true"),
+                ])
+                .header("Authorization", bearer(token))
+                .header(
+                    "Content-Type",
+                    format!("multipart/related; boundary={boundary}"),
+                )
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| format!("Drive upload failed: {e}"))?;
+            let (status, data, text) = read_json(response).await;
+            if status != 200 && status != 201 {
+                return Err(format!(
+                    "Drive upload failed ({status}): {}",
+                    take_chars(&text, 200)
+                ));
+            }
+            let file_id = data.get("id").cloned().unwrap_or(Value::Null);
+            Ok((data, json!({"file_id": file_id, "name": name})))
+        }
+        other => Err(format!("Unknown action: {other}")),
+    }
+}
+
+async fn google_drive_test(base: &str, token: &str) -> Result<(), String> {
+    let client = http_client(30)?;
+    let response = client
+        .get(format!("{base}/files"))
+        .query(&[
+            ("q", "trashed = false"),
+            ("pageSize", "1"),
+            (
+                "fields",
+                "files(id,name,mimeType,size,modifiedTime,parents),nextPageToken",
+            ),
+            ("supportsAllDrives", "true"),
+            ("includeItemsFromAllDrives", "true"),
+        ])
+        .header("Authorization", bearer(token))
+        .send()
+        .await
+        .map_err(|e| format!("Drive list failed: {e}"))?;
+    let (status, _, text) = read_json(response).await;
+    if status != 200 {
+        return Err(format!(
+            "Drive list failed ({status}): {}",
+            take_chars(&text, 200)
+        ));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------- gmail
+async fn gmail_action(
+    ctx: &OAuthCtx<'_>,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let token = ctx.google_token().await?;
+    gmail_with_base(GMAIL_API, &token, action, params, approved).await
+}
+
+async fn gmail_with_base(
+    base: &str,
+    token: &str,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let client = http_client(60)?;
+    match action {
+        "list_messages" => {
+            let max_results = int_param(params, "max_results", 25);
+            let query = param_str(params, "query");
+            let mut request = client
+                .get(format!("{base}/users/me/messages"))
+                .header("Authorization", bearer(token))
+                .query(&[("maxResults", max_results.to_string())]);
+            if !query.is_empty() {
+                request = request.query(&[("q", query)]);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| format!("Gmail list failed: {e}"))?;
+            let (status, data, text) = read_json(response).await;
+            if status != 200 {
+                return Err(format!(
+                    "Gmail list failed ({status}): {}",
+                    take_chars(&text, 200)
+                ));
+            }
+            let messages = data.get("messages").cloned().unwrap_or_else(|| json!([]));
+            let count = messages.as_array().map(Vec::len).unwrap_or(0);
+            Ok((json!({"messages": messages}), json!({"count": count})))
+        }
+        "get_message" => {
+            let message_id = param_str(params, "message_id");
+            if message_id.is_empty() {
+                return Err("message_id is required".to_string());
+            }
+            let response = client
+                .get(format!(
+                    "{base}/users/me/messages/{}",
+                    encode_path(message_id)
+                ))
+                .query(&[("format", "full")])
+                .header("Authorization", bearer(token))
+                .send()
+                .await
+                .map_err(|e| format!("Gmail get failed: {e}"))?;
+            let (status, data, text) = read_json(response).await;
+            if status != 200 {
+                return Err(format!(
+                    "Gmail get failed ({status}): {}",
+                    take_chars(&text, 200)
+                ));
+            }
+            let parsed = gmail_parse_message(&data);
+            Ok((parsed, json!({"message_id": message_id})))
+        }
+        "send_message" => {
+            if !approved {
+                return Err("Sending email requires explicit approval.".to_string());
+            }
+            let to = param_str(params, "to");
+            let subject = param_str(params, "subject");
+            if to.is_empty() || subject.is_empty() {
+                return Err("to and subject are required".to_string());
+            }
+            let body = param_str(params, "body");
+            let cc = param_str(params, "cc");
+            let raw = gmail_build_raw(to, subject, body, cc);
+            let response = client
+                .post(format!("{base}/users/me/messages/send"))
+                .header("Authorization", bearer(token))
+                .json(&json!({"raw": raw}))
+                .send()
+                .await
+                .map_err(|e| format!("Gmail send failed: {e}"))?;
+            let (status, data, text) = read_json(response).await;
+            if status != 200 {
+                return Err(format!(
+                    "Gmail send failed ({status}): {}",
+                    take_chars(&text, 200)
+                ));
+            }
+            let message_id = data.get("id").cloned().unwrap_or(Value::Null);
+            Ok((
+                data,
+                json!({"to": to, "subject": subject, "message_id": message_id}),
+            ))
+        }
+        other => Err(format!("Unknown action: {other}")),
+    }
+}
+
+fn gmail_decode_b64url(text: &str) -> String {
+    let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let trimmed = cleaned.trim_end_matches('=');
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .unwrap_or_default()
+}
+
+fn gmail_walk(part: &Value) -> String {
+    if part.get("mimeType").and_then(Value::as_str) == Some("text/plain") {
+        if let Some(data) = part
+            .get("body")
+            .and_then(|b| b.get("data"))
+            .and_then(Value::as_str)
+        {
+            if !data.is_empty() {
+                return gmail_decode_b64url(data);
+            }
+        }
+    }
+    if let Some(parts) = part.get("parts").and_then(Value::as_array) {
+        for sub in parts {
+            let found = gmail_walk(sub);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    String::new()
+}
+
+fn gmail_collect_attachments(part: &Value, out: &mut Vec<Value>) {
+    let body = part.get("body").cloned().unwrap_or_else(|| json!({}));
+    let filename = part.get("filename").and_then(Value::as_str).unwrap_or("");
+    if !filename.is_empty() {
+        if let Some(attachment_id) = body.get("attachmentId").and_then(Value::as_str) {
+            if !attachment_id.is_empty() {
+                out.push(json!({
+                    "filename": filename,
+                    "attachment_id": attachment_id,
+                    "mime": part.get("mimeType").cloned().unwrap_or(Value::Null),
+                    "size": body.get("size").cloned().unwrap_or(json!(0)),
+                }));
+            }
+        }
+    }
+    if let Some(parts) = part.get("parts").and_then(Value::as_array) {
+        for sub in parts {
+            gmail_collect_attachments(sub, out);
+        }
+    }
+}
+
+fn gmail_parse_message(data: &Value) -> Value {
+    let payload = data.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let mut headers = std::collections::HashMap::new();
+    if let Some(list) = payload.get("headers").and_then(Value::as_array) {
+        for header in list {
+            let name = header
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let value = header
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() {
+                headers.insert(name, value);
+            }
+        }
+    }
+    let header = |key: &str| headers.get(key).cloned().unwrap_or_default();
+    let mut attachments = Vec::new();
+    gmail_collect_attachments(&payload, &mut attachments);
+    json!({
+        "id": data.get("id").cloned().unwrap_or(Value::Null),
+        "thread_id": data.get("threadId").cloned().unwrap_or(Value::Null),
+        "from": header("from"),
+        "to": header("to"),
+        "subject": header("subject"),
+        "date": header("date"),
+        "snippet": data.get("snippet").cloned().unwrap_or(Value::Null),
+        "body": gmail_walk(&payload),
+        "attachments": attachments,
+        "label_ids": data.get("labelIds").cloned().unwrap_or_else(|| json!([])),
+    })
+}
+
+fn gmail_build_raw(to: &str, subject: &str, body: &str, cc: &str) -> String {
+    let mut message = format!(
+        "Content-Type: text/plain; charset=\"utf-8\"\nMIME-Version: 1.0\nContent-Transfer-Encoding: base64\nTo: {to}\nSubject: {subject}\n"
+    );
+    if !cc.is_empty() {
+        message.push_str(&format!("Cc: {cc}\n"));
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
+    let wrapped: Vec<String> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|chunk| String::from_utf8_lossy(chunk).to_string())
+        .collect();
+    message.push('\n');
+    message.push_str(&wrapped.join("\n"));
+    message.push('\n');
+    base64::engine::general_purpose::URL_SAFE.encode(message.as_bytes())
+}
+
+async fn gmail_test(base: &str, token: &str) -> Result<(), String> {
+    let client = http_client(30)?;
+    let response = client
+        .get(format!("{base}/users/me/messages"))
+        .query(&[("maxResults", "1")])
+        .header("Authorization", bearer(token))
+        .send()
+        .await
+        .map_err(|e| format!("Gmail list failed: {e}"))?;
+    let (status, _, text) = read_json(response).await;
+    if status != 200 {
+        return Err(format!(
+            "Gmail list failed ({status}): {}",
+            take_chars(&text, 200)
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------- google calendar
+async fn google_calendar_action(
+    ctx: &OAuthCtx<'_>,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let token = ctx.google_token().await?;
+    google_calendar_with_base(CALENDAR_API, &token, action, params, approved).await
+}
+
+async fn google_calendar_with_base(
+    base: &str,
+    token: &str,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let client = http_client(30)?;
+    let calendar = {
+        let value = param_str(params, "calendar_id");
+        if value.is_empty() {
+            "primary".to_string()
+        } else {
+            value.to_string()
+        }
+    };
+    let calendar_id = encode_path(&calendar);
+    match action {
+        "list_events" => {
+            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let time_min = {
+                let value = param_str(params, "time_min");
+                if value.is_empty() {
+                    now
+                } else {
+                    value.to_string()
+                }
+            };
+            let max_results = int_param(params, "max_results", 25).max(1);
+            let mut query = vec![
+                ("timeMin", time_min),
+                ("maxResults", max_results.to_string()),
+                ("singleEvents", "true".to_string()),
+                ("orderBy", "startTime".to_string()),
+            ];
+            let time_max = param_str(params, "time_max");
+            if !time_max.is_empty() {
+                query.push(("timeMax", time_max.to_string()));
+            }
+            let response = client
+                .get(format!("{base}/calendars/{calendar_id}/events"))
+                .query(&query)
+                .header("Authorization", bearer(token))
+                .send()
+                .await
+                .map_err(|e| format!("Calendar list failed: {e}"))?;
+            let (status, data, text) = read_json(response).await;
+            if status != 200 {
+                return Err(format!(
+                    "Calendar list failed ({status}): {}",
+                    take_chars(&text, 200)
+                ));
+            }
+            let events: Vec<Value> = data
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|e| {
+                            json!({
+                                "id": e.get("id").cloned().unwrap_or(Value::Null),
+                                "summary": e.get("summary").cloned().unwrap_or(Value::Null),
+                                "start": e.get("start").cloned().unwrap_or(Value::Null),
+                                "end": e.get("end").cloned().unwrap_or(Value::Null),
+                                "htmlLink": e.get("htmlLink").cloned().unwrap_or(Value::Null),
+                                "status": e.get("status").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = events.len();
+            Ok((json!({"events": events}), json!({"count": count})))
+        }
+        "create_event" => {
+            if !approved {
+                return Err("Creating a calendar event requires explicit approval.".to_string());
+            }
+            let summary = param_str(params, "summary");
+            let start = param_str(params, "start");
+            let end = param_str(params, "end");
+            if summary.is_empty() || start.is_empty() || end.is_empty() {
+                return Err("summary, start and end are required (ISO 8601 timestamps)".to_string());
+            }
+            let start_value = if start.contains('T') {
+                json!({"dateTime": start})
+            } else {
+                json!({"date": start})
+            };
+            let end_value = if end.contains('T') {
+                json!({"dateTime": end})
+            } else {
+                json!({"date": end})
+            };
+            let body = json!({
+                "summary": summary,
+                "description": param_str(params, "description"),
+                "start": start_value,
+                "end": end_value,
+            });
+            let response = client
+                .post(format!("{base}/calendars/{calendar_id}/events"))
+                .header("Authorization", bearer(token))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("Calendar create failed: {e}"))?;
+            let (status, data, text) = read_json(response).await;
+            if status != 200 && status != 201 {
+                return Err(format!(
+                    "Calendar create failed ({status}): {}",
+                    take_chars(&text, 200)
+                ));
+            }
+            let id = data.get("id").cloned().unwrap_or(Value::Null);
+            Ok((
+                json!({
+                    "id": id,
+                    "htmlLink": data.get("htmlLink").cloned().unwrap_or(Value::Null),
+                    "summary": data.get("summary").cloned().unwrap_or(Value::Null),
+                }),
+                json!({"id": id, "summary": summary}),
+            ))
+        }
+        other => Err(format!("Unknown action: {other}")),
+    }
+}
+
+async fn google_calendar_test(base: &str, token: &str) -> Result<(), String> {
+    let client = http_client(30)?;
+    let response = client
+        .get(format!("{base}/calendars/primary/events"))
+        .query(&[("maxResults", "1")])
+        .header("Authorization", bearer(token))
+        .send()
+        .await
+        .map_err(|e| format!("Calendar list failed: {e}"))?;
+    let (status, _, text) = read_json(response).await;
+    if status != 200 {
+        return Err(format!(
+            "Calendar list failed ({status}): {}",
+            take_chars(&text, 200)
+        ));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ google sheets
+async fn google_sheets_action(
+    ctx: &OAuthCtx<'_>,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let token = ctx.google_token().await?;
+    google_sheets_with_base(SHEETS_API, &token, action, params, approved).await
+}
+
+async fn google_sheets_with_base(
+    base: &str,
+    token: &str,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let client = http_client(30)?;
+    let sheet_id = param_str(params, "spreadsheet_id");
+    let cell_range = param_str(params, "range");
+    if sheet_id.is_empty() || cell_range.is_empty() {
+        return Err("spreadsheet_id and range are required".to_string());
+    }
+    let range_path = encode_path(cell_range);
+    match action {
+        "get_values" => {
+            let response = client
+                .get(format!("{base}/{sheet_id}/values/{range_path}"))
+                .header("Authorization", bearer(token))
+                .send()
+                .await
+                .map_err(|e| format!("Sheets read failed: {e}"))?;
+            let (status, data, text) = read_json(response).await;
+            if status != 200 {
+                return Err(format!(
+                    "Sheets read failed ({status}): {}",
+                    take_chars(&text, 200)
+                ));
+            }
+            let range = data.get("range").cloned().unwrap_or(Value::Null);
+            let values = data.get("values").cloned().unwrap_or_else(|| json!([]));
+            Ok((
+                json!({"range": range, "values": values}),
+                json!({"spreadsheet_id": sheet_id, "range": range}),
+            ))
+        }
+        "append_row" => {
+            if !approved {
+                return Err(
+                    "Appending rows to Google Sheets requires explicit approval.".to_string(),
+                );
+            }
+            let mut rows = params
+                .get("values")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !rows.is_empty() && !rows[0].is_array() {
+                rows = vec![Value::Array(rows)];
+            }
+            if rows.is_empty() {
+                return Err("values is required (a row as an array of cells)".to_string());
+            }
+            let response = client
+                .post(format!("{base}/{sheet_id}/values/{range_path}:append"))
+                .query(&[
+                    ("valueInputOption", "USER_ENTERED"),
+                    ("insertDataOption", "INSERT_ROWS"),
+                ])
+                .header("Authorization", bearer(token))
+                .json(&json!({"values": rows}))
+                .send()
+                .await
+                .map_err(|e| format!("Sheets append failed: {e}"))?;
+            let (status, data, text) = read_json(response).await;
+            if status != 200 {
+                return Err(format!(
+                    "Sheets append failed ({status}): {}",
+                    take_chars(&text, 200)
+                ));
+            }
+            let updates = data.get("updates").cloned().unwrap_or_else(|| json!({}));
+            Ok((
+                json!({
+                    "updatedRange": updates.get("updatedRange").cloned().unwrap_or(Value::Null),
+                    "updatedRows": updates.get("updatedRows").cloned().unwrap_or(Value::Null),
+                }),
+                json!({"spreadsheet_id": sheet_id, "range": cell_range, "rows": rows.len()}),
+            ))
+        }
+        other => Err(format!("Unknown action: {other}")),
+    }
+}
+
+// ---------------------------------------------------------------- onedrive
+async fn graph_request(
+    client: &reqwest::Client,
+    base: &str,
+    method: reqwest::Method,
+    path: &str,
+    token: &str,
+    query: &Pairs,
+    body: Option<&Value>,
+) -> Result<Value, String> {
+    let mut request = client
+        .request(method, format!("{base}{path}"))
+        .header("Authorization", bearer(token))
+        .header("Accept", "application/json");
+    if !query.is_empty() {
+        request = request.query(query);
+    }
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("Microsoft Graph request failed: {e}"))?;
+    graph_json(response).await
+}
+
+async fn graph_upload(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    token: &str,
+    content: Vec<u8>,
+) -> Result<Value, String> {
+    let response = client
+        .put(format!("{base}{path}"))
+        .header("Authorization", bearer(token))
+        .header("Content-Type", "application/octet-stream")
+        .body(content)
+        .send()
+        .await
+        .map_err(|e| format!("Microsoft Graph request failed: {e}"))?;
+    graph_json(response).await
+}
+
+async fn graph_json(response: reqwest::Response) -> Result<Value, String> {
+    let (status, data, text) = read_json(response).await;
+    if status == 204 {
+        return Ok(json!({}));
+    }
+    if status >= 400 {
+        let message = data
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| take_chars(&text, 200));
+        return Err(format!("Microsoft Graph error ({status}): {message}"));
+    }
+    if data.is_null() {
+        Ok(json!({}))
+    } else {
+        Ok(data)
+    }
+}
+
+async fn onedrive_action(
+    ctx: &OAuthCtx<'_>,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let token = ctx.microsoft_token().await?;
+    onedrive_with_base(GRAPH_API, &token, action, params, approved).await
+}
+
+async fn onedrive_with_base(
+    base: &str,
+    token: &str,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let client = http_client(40)?;
+    match action {
+        "list_files" => {
+            let folder = {
+                let value = param_str(params, "folder_id");
+                if value.is_empty() {
+                    "root".to_string()
+                } else {
+                    value.to_string()
+                }
+            };
+            let query = vec![("$top".to_string(), "100".to_string())];
+            let data = graph_request(
+                &client,
+                base,
+                reqwest::Method::GET,
+                &format!("/me/drive/items/{}/children", encode_path(&folder)),
+                token,
+                &query,
+                None,
+            )
+            .await?;
+            let files: Vec<Value> = data
+                .get("value")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|f| {
+                            json!({
+                                "id": f.get("id").cloned().unwrap_or(Value::Null),
+                                "name": f.get("name").cloned().unwrap_or(Value::Null),
+                                "size": f.get("size").cloned().unwrap_or(Value::Null),
+                                "type": if f.get("folder").map(|v| !v.is_null()).unwrap_or(false) { "folder" } else { "file" },
+                                "modified": f.get("lastModifiedDateTime").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = files.len();
+            Ok((json!({"files": files}), json!({"count": count})))
+        }
+        "get_file" => {
+            let item_id = param_str(params, "item_id");
+            let item = graph_request(
+                &client,
+                base,
+                reqwest::Method::GET,
+                &format!("/me/drive/items/{}", encode_path(item_id)),
+                token,
+                &Vec::new(),
+                None,
+            )
+            .await?;
+            let id = item.get("id").cloned().unwrap_or(Value::Null);
+            Ok((item, json!({"id": id})))
+        }
+        "upload_file" => {
+            if !approved {
+                return Err("Uploading a file to OneDrive requires approval.".to_string());
+            }
+            let local_path = param_str(params, "local_path");
+            let name = param_str(params, "name");
+            if local_path.is_empty() || name.is_empty() {
+                return Err("local_path and name are required".to_string());
+            }
+            let content = std::fs::read(local_path)
+                .map_err(|e| format!("Could not read `{local_path}`: {e}"))?;
+            let data = graph_upload(
+                &client,
+                base,
+                &format!("/me/drive/root:/{name}:/content"),
+                token,
+                content,
+            )
+            .await?;
+            let id = data.get("id").cloned().unwrap_or(Value::Null);
+            Ok((
+                json!({
+                    "id": id,
+                    "name": data.get("name").cloned().unwrap_or(Value::Null),
+                    "webUrl": data.get("webUrl").cloned().unwrap_or(Value::Null),
+                }),
+                json!({"id": id, "name": name}),
+            ))
+        }
+        other => Err(format!("Unknown action: {other}")),
+    }
+}
+
+async fn onedrive_test(base: &str, token: &str) -> Result<(), String> {
+    let client = http_client(30)?;
+    let data = graph_request(
+        &client,
+        base,
+        reqwest::Method::GET,
+        "/me/drive/root",
+        token,
+        &Vec::new(),
+        None,
+    )
+    .await?;
+    let has_value = data.get("id").map(|v| !v.is_null()).unwrap_or(false)
+        || data.get("name").map(|v| !v.is_null()).unwrap_or(false);
+    if !has_value {
+        return Err("OneDrive test failed".to_string());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- outlook
+async fn outlook_action(
+    ctx: &OAuthCtx<'_>,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let token = ctx.microsoft_token().await?;
+    outlook_with_base(GRAPH_API, &token, action, params, approved).await
+}
+
+async fn outlook_with_base(
+    base: &str,
+    token: &str,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let client = http_client(40)?;
+    match action {
+        "list_messages" => {
+            let max_results = int_param(params, "max_results", 25).max(1);
+            let query = vec![
+                ("$top".to_string(), max_results.to_string()),
+                (
+                    "$select".to_string(),
+                    "id,subject,from,receivedDateTime,isRead,bodyPreview".to_string(),
+                ),
+            ];
+            let data = graph_request(
+                &client,
+                base,
+                reqwest::Method::GET,
+                "/me/messages",
+                token,
+                &query,
+                None,
+            )
+            .await?;
+            let messages: Vec<Value> = data
+                .get("value")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|m| {
+                            let from = m
+                                .get("from")
+                                .and_then(|f| f.get("emailAddress"))
+                                .and_then(|e| e.get("address"))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            json!({
+                                "id": m.get("id").cloned().unwrap_or(Value::Null),
+                                "subject": m.get("subject").cloned().unwrap_or(Value::Null),
+                                "from": from,
+                                "received": m.get("receivedDateTime").cloned().unwrap_or(Value::Null),
+                                "is_read": m.get("isRead").cloned().unwrap_or(Value::Null),
+                                "preview": m.get("bodyPreview").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = messages.len();
+            Ok((json!({"messages": messages}), json!({"count": count})))
+        }
+        "get_message" => {
+            let message_id = param_str(params, "message_id");
+            let message = graph_request(
+                &client,
+                base,
+                reqwest::Method::GET,
+                &format!("/me/messages/{}", encode_path(message_id)),
+                token,
+                &Vec::new(),
+                None,
+            )
+            .await?;
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            Ok((message, json!({"id": id})))
+        }
+        "send_message" => {
+            if !approved {
+                return Err("Sending email requires explicit approval.".to_string());
+            }
+            let to = param_str(params, "to");
+            let subject = param_str(params, "subject");
+            if to.is_empty() || subject.is_empty() {
+                return Err("to and subject are required".to_string());
+            }
+            let body = json!({
+                "message": {
+                    "subject": subject,
+                    "body": {
+                        "contentType": "Text",
+                        "content": param_str(params, "body"),
+                    },
+                    "toRecipients": [{"emailAddress": {"address": to}}],
+                }
+            });
+            graph_request(
+                &client,
+                base,
+                reqwest::Method::POST,
+                "/me/sendMail",
+                token,
+                &Vec::new(),
+                Some(&body),
+            )
+            .await?;
+            Ok((
+                json!({"ok": true, "to": to, "subject": subject}),
+                json!({"to": to, "subject": subject}),
+            ))
+        }
+        other => Err(format!("Unknown action: {other}")),
+    }
+}
+
+async fn outlook_test(base: &str, token: &str) -> Result<(), String> {
+    let client = http_client(30)?;
+    let data = graph_request(
+        &client,
+        base,
+        reqwest::Method::GET,
+        "/me/messages",
+        token,
+        &vec![("$top".to_string(), "1".to_string())],
+        None,
+    )
+    .await?;
+    if data.get("value").is_none() {
+        return Err("Outlook test failed".to_string());
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------- microsoft calendar
+async fn microsoft_calendar_action(
+    ctx: &OAuthCtx<'_>,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let token = ctx.microsoft_token().await?;
+    microsoft_calendar_with_base(GRAPH_API, &token, action, params, approved).await
+}
+
+async fn microsoft_calendar_with_base(
+    base: &str,
+    token: &str,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let client = http_client(40)?;
+    match action {
+        "list_events" => {
+            let max_results = int_param(params, "max_results", 25).max(1);
+            let query = vec![
+                ("$top".to_string(), max_results.to_string()),
+                ("$orderby".to_string(), "start/dateTime".to_string()),
+            ];
+            let data = graph_request(
+                &client,
+                base,
+                reqwest::Method::GET,
+                "/me/events",
+                token,
+                &query,
+                None,
+            )
+            .await?;
+            let events: Vec<Value> = data
+                .get("value")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|e| {
+                            let location = e
+                                .get("location")
+                                .and_then(|l| l.get("displayName"))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            json!({
+                                "id": e.get("id").cloned().unwrap_or(Value::Null),
+                                "subject": e.get("subject").cloned().unwrap_or(Value::Null),
+                                "start": e.get("start").cloned().unwrap_or(Value::Null),
+                                "end": e.get("end").cloned().unwrap_or(Value::Null),
+                                "location": location,
+                                "webLink": e.get("webLink").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = events.len();
+            Ok((json!({"events": events}), json!({"count": count})))
+        }
+        "create_event" => {
+            if !approved {
+                return Err("Creating a calendar event requires approval.".to_string());
+            }
+            let subject = param_str(params, "subject");
+            let start = param_str(params, "start");
+            let end = param_str(params, "end");
+            if subject.is_empty() || start.is_empty() || end.is_empty() {
+                return Err("subject, start and end are required (ISO 8601)".to_string());
+            }
+            let body = json!({
+                "subject": subject,
+                "start": {"dateTime": start, "timeZone": "UTC"},
+                "end": {"dateTime": end, "timeZone": "UTC"},
+            });
+            let data = graph_request(
+                &client,
+                base,
+                reqwest::Method::POST,
+                "/me/events",
+                token,
+                &Vec::new(),
+                Some(&body),
+            )
+            .await?;
+            let id = data.get("id").cloned().unwrap_or(Value::Null);
+            Ok((
+                json!({
+                    "id": id,
+                    "webLink": data.get("webLink").cloned().unwrap_or(Value::Null),
+                }),
+                json!({"id": id, "subject": subject}),
+            ))
+        }
+        other => Err(format!("Unknown action: {other}")),
+    }
+}
+
+async fn microsoft_calendar_test(base: &str, token: &str) -> Result<(), String> {
+    let client = http_client(30)?;
+    let data = graph_request(
+        &client,
+        base,
+        reqwest::Method::GET,
+        "/me/events",
+        token,
+        &vec![("$top".to_string(), "1".to_string())],
+        None,
+    )
+    .await?;
+    if data.get("value").is_none() {
+        return Err("Microsoft Calendar test failed".to_string());
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------- teams
+async fn teams_action(
+    ctx: &OAuthCtx<'_>,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let token = ctx.microsoft_token().await?;
+    teams_with_base(GRAPH_API, &token, action, params, approved).await
+}
+
+async fn teams_with_base(
+    base: &str,
+    token: &str,
+    action: &str,
+    params: &Value,
+    approved: bool,
+) -> Result<(Value, Value), String> {
+    let client = http_client(40)?;
+    match action {
+        "list_chats" => {
+            let max_results = int_param(params, "max_results", 20).max(1);
+            let data = graph_request(
+                &client,
+                base,
+                reqwest::Method::GET,
+                "/me/chats",
+                token,
+                &vec![("$top".to_string(), max_results.to_string())],
+                None,
+            )
+            .await?;
+            let chats: Vec<Value> = data
+                .get("value")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.get("id").cloned().unwrap_or(Value::Null),
+                                "topic": c.get("topic").cloned().unwrap_or(Value::Null),
+                                "type": c.get("chatType").cloned().unwrap_or(Value::Null),
+                                "updated": c.get("lastUpdatedDateTime").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = chats.len();
+            Ok((json!({"chats": chats}), json!({"count": count})))
+        }
+        "send_chat_message" => {
+            if !approved {
+                return Err("Sending a Teams message requires explicit approval.".to_string());
+            }
+            let chat_id = param_str(params, "chat_id");
+            let text = param_str(params, "text");
+            if chat_id.is_empty() || text.is_empty() {
+                return Err("chat_id and text are required".to_string());
+            }
+            let body = json!({"body": {"content": text}});
+            let data = graph_request(
+                &client,
+                base,
+                reqwest::Method::POST,
+                &format!("/me/chats/{}/messages", encode_path(chat_id)),
+                token,
+                &Vec::new(),
+                Some(&body),
+            )
+            .await?;
+            let id = data.get("id").cloned().unwrap_or(Value::Null);
+            Ok((
+                json!({"id": id, "ok": true}),
+                json!({"chat_id": chat_id, "id": id}),
+            ))
+        }
+        other => Err(format!("Unknown action: {other}")),
+    }
+}
+
+async fn teams_test(base: &str, token: &str) -> Result<(), String> {
+    let client = http_client(30)?;
+    let data = graph_request(
+        &client,
+        base,
+        reqwest::Method::GET,
+        "/me/chats",
+        token,
+        &vec![("$top".to_string(), "1".to_string())],
+        None,
+    )
+    .await?;
+    if data.get("value").is_none() {
+        return Err("Teams test failed".to_string());
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------- account tests
 async fn set_account_status(store: &Store, account_id: &str, status: &str, error: &str) {
     let sql = format!(
@@ -1994,6 +3520,14 @@ pub(crate) async fn test_account_with_vault(
         .ok()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
+    let oauth = OAuthCtx {
+        vault,
+        connector_id: &connector_id,
+        account_id,
+        config: &config,
+        secret: &secret,
+        tokens_text: &tokens_text,
+    };
     let outcome: Result<(), String> = match connector_id.as_str() {
         "local-fs" => Ok(()),
         "custom-api" => test_custom_api(&config, &secret).await,
@@ -2052,6 +3586,35 @@ pub(crate) async fn test_account_with_vault(
                 telegram_test(&format!("https://api.telegram.org/bot{secret}")).await
             }
         }
+        "google-drive" => match oauth.google_token().await {
+            Ok(token) => google_drive_test(DRIVE_API, &token).await,
+            Err(e) => Err(e),
+        },
+        "gmail" => match oauth.google_token().await {
+            Ok(token) => gmail_test(GMAIL_API, &token).await,
+            Err(e) => Err(e),
+        },
+        "google-calendar" => match oauth.google_token().await {
+            Ok(token) => google_calendar_test(CALENDAR_API, &token).await,
+            Err(e) => Err(e),
+        },
+        "google-sheets" => oauth.google_token().await.map(|_| ()),
+        "onedrive" => match oauth.microsoft_token().await {
+            Ok(token) => onedrive_test(GRAPH_API, &token).await,
+            Err(e) => Err(e),
+        },
+        "outlook" => match oauth.microsoft_token().await {
+            Ok(token) => outlook_test(GRAPH_API, &token).await,
+            Err(e) => Err(e),
+        },
+        "microsoft-calendar" => match oauth.microsoft_token().await {
+            Ok(token) => microsoft_calendar_test(GRAPH_API, &token).await,
+            Err(e) => Err(e),
+        },
+        "teams" => match oauth.microsoft_token().await {
+            Ok(token) => teams_test(GRAPH_API, &token).await,
+            Err(e) => Err(e),
+        },
         other => Err(format!(
             "Connector '{other}' needs the Python connectors runtime; not ported to the Rust CLI yet"
         )),
@@ -2537,10 +4100,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_connectors_report_not_ported() {
+    async fn unknown_connectors_report_not_ported() {
         let store = Store::open_for_tests().await.unwrap();
-        insert_account(&store, "acc-drive", "google-drive", json!({}), true).await;
-        let err = execute_with_vault(&store, None, "acc-drive", "list_files", &json!({}), true)
+        insert_account(&store, "acc-unknown", "future-connector", json!({}), true).await;
+        let err = execute_with_vault(&store, None, "acc-unknown", "list_files", &json!({}), true)
             .await
             .unwrap_err();
         assert!(err.contains("not ported"), "{err}");
@@ -2762,5 +4325,315 @@ mod tests {
             "failed with key [REDACTED]"
         );
         assert_eq!(redact_secret("failed", "abc"), "failed");
+    }
+
+    #[tokio::test]
+    async fn google_drive_lists_files_and_upload_needs_approval() {
+        let (base, server) = mock_once(r#"{"files":[{"id":"f1","name":"notes.txt"}]}"#).await;
+        let (result, detail) = google_drive_with_base(
+            &base,
+            &base,
+            "tok",
+            "list_files",
+            &json!({}),
+            false,
+            &std::env::temp_dir(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["files"][0]["name"], "notes.txt");
+        assert_eq!(detail["count"], 1);
+        server.await.unwrap();
+        let err = google_drive_with_base(
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            "tok",
+            "upload_copy",
+            &json!({"local_path": "x", "name": "y"}),
+            false,
+            &std::env::temp_dir(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("explicit approval"), "{err}");
+        let dir = std::env::temp_dir().join(format!("loop-drive-{}", new_hex_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("copy.txt");
+        std::fs::write(&local, "hello").unwrap();
+        let (up_base, up_server) = mock_once(r#"{"id":"up1","name":"copy.txt"}"#).await;
+        let (result, detail) = google_drive_with_base(
+            &up_base,
+            &up_base,
+            "tok",
+            "upload_copy",
+            &json!({"local_path": local.display().to_string(), "name": "copy.txt"}),
+            true,
+            &dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["id"], "up1");
+        assert_eq!(detail["name"], "copy.txt");
+        up_server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gmail_parses_message_and_send_uses_mock() {
+        let (base, server) = mock_once(
+            r#"{"id":"m1","threadId":"t1","snippet":"snip","labelIds":["INBOX"],"payload":{"mimeType":"multipart/alternative","headers":[{"name":"From","value":"a@b.c"},{"name":"Subject","value":"Hi"}],"parts":[{"mimeType":"text/plain","body":{"data":"SGVsbG8"}}]}}"#,
+        )
+        .await;
+        let (parsed, detail) = gmail_with_base(
+            &base,
+            "tok",
+            "get_message",
+            &json!({"message_id": "m1"}),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(parsed["subject"], "Hi");
+        assert_eq!(parsed["body"], "Hello");
+        assert_eq!(parsed["from"], "a@b.c");
+        assert_eq!(detail["message_id"], "m1");
+        server.await.unwrap();
+        let err = gmail_with_base(
+            "http://127.0.0.1:1",
+            "tok",
+            "send_message",
+            &json!({"to": "a@b.c", "subject": "Hi", "body": "Hello"}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("explicit approval"), "{err}");
+        let (send_base, send_server) = mock_once(r#"{"id":"sent1"}"#).await;
+        let (result, detail) = gmail_with_base(
+            &send_base,
+            "tok",
+            "send_message",
+            &json!({"to": "a@b.c", "subject": "Hi", "body": "Hello"}),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["id"], "sent1");
+        assert_eq!(detail["message_id"], "sent1");
+        send_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn google_calendar_lists_events_and_create_needs_approval() {
+        let (base, server) =
+            mock_once(r#"{"items":[{"id":"e1","summary":"Meet","status":"confirmed"}]}"#).await;
+        let (result, detail) = google_calendar_with_base(
+            &base,
+            "tok",
+            "list_events",
+            &json!({"time_min": "2026-01-01T00:00:00Z"}),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["events"][0]["summary"], "Meet");
+        assert_eq!(detail["count"], 1);
+        server.await.unwrap();
+        let err = google_calendar_with_base(
+            "http://127.0.0.1:1",
+            "tok",
+            "create_event",
+            &json!({"summary": "Meet", "start": "2026-01-01T10:00:00Z", "end": "2026-01-01T11:00:00Z"}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("explicit approval"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn google_sheets_reads_range_and_append_needs_approval() {
+        let (base, server) = mock_once(r#"{"range":"Sheet1!A1:B2","values":[["a","b"]]}"#).await;
+        let (result, detail) = google_sheets_with_base(
+            &base,
+            "tok",
+            "get_values",
+            &json!({"spreadsheet_id": "sheet1", "range": "Sheet1!A1:B2"}),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["values"][0][1], "b");
+        assert_eq!(detail["range"], "Sheet1!A1:B2");
+        server.await.unwrap();
+        let err = google_sheets_with_base(
+            "http://127.0.0.1:1",
+            "tok",
+            "append_row",
+            &json!({"spreadsheet_id": "sheet1", "range": "A1", "values": ["x"]}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("explicit approval"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn onedrive_lists_files_and_upload_needs_approval() {
+        let (base, server) =
+            mock_once(r#"{"value":[{"id":"d1","name":"docs","folder":{},"size":0}]}"#).await;
+        let (result, detail) = onedrive_with_base(&base, "tok", "list_files", &json!({}), false)
+            .await
+            .unwrap();
+        assert_eq!(result["files"][0]["type"], "folder");
+        assert_eq!(detail["count"], 1);
+        server.await.unwrap();
+        let err = onedrive_with_base(
+            "http://127.0.0.1:1",
+            "tok",
+            "upload_file",
+            &json!({"local_path": "x", "name": "y"}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("requires approval"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn outlook_lists_messages_and_send_needs_approval() {
+        let (base, server) = mock_once(
+            r#"{"value":[{"id":"m1","subject":"Hi","from":{"emailAddress":{"address":"a@b.c"}},"isRead":false}]}"#,
+        )
+        .await;
+        let (result, detail) = outlook_with_base(&base, "tok", "list_messages", &json!({}), false)
+            .await
+            .unwrap();
+        assert_eq!(result["messages"][0]["from"], "a@b.c");
+        assert_eq!(detail["count"], 1);
+        server.await.unwrap();
+        let err = outlook_with_base(
+            "http://127.0.0.1:1",
+            "tok",
+            "send_message",
+            &json!({"to": "a@b.c", "subject": "Hi", "body": "Hello"}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("explicit approval"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn microsoft_calendar_lists_and_create_needs_approval() {
+        let (base, server) = mock_once(
+            r#"{"value":[{"id":"e1","subject":"Meet","location":{"displayName":"Room"}}]}"#,
+        )
+        .await;
+        let (result, detail) =
+            microsoft_calendar_with_base(&base, "tok", "list_events", &json!({}), false)
+                .await
+                .unwrap();
+        assert_eq!(result["events"][0]["location"], "Room");
+        assert_eq!(detail["count"], 1);
+        server.await.unwrap();
+        let err = microsoft_calendar_with_base(
+            "http://127.0.0.1:1",
+            "tok",
+            "create_event",
+            &json!({"subject": "Meet", "start": "2026-01-01T10:00:00Z", "end": "2026-01-01T11:00:00Z"}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("requires approval"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn teams_lists_chats_and_send_needs_approval() {
+        let (base, server) =
+            mock_once(r#"{"value":[{"id":"c1","topic":"Chat","chatType":"oneOnOne"}]}"#).await;
+        let (result, detail) = teams_with_base(&base, "tok", "list_chats", &json!({}), false)
+            .await
+            .unwrap();
+        assert_eq!(result["chats"][0]["topic"], "Chat");
+        assert_eq!(detail["count"], 1);
+        server.await.unwrap();
+        let err = teams_with_base(
+            "http://127.0.0.1:1",
+            "tok",
+            "send_chat_message",
+            &json!({"chat_id": "c1", "text": "Hi"}),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("explicit approval"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_uses_mock_token_endpoint() {
+        let (base, server) = mock_once(r#"{"access_token":"new","expires_in":3600}"#).await;
+        let client = http_client(5).unwrap();
+        let fresh = google_refresh(&client, &format!("{base}/token"), "cid", "secret", "rt")
+            .await
+            .unwrap();
+        assert_eq!(fresh["access_token"], "new");
+        assert_eq!(fresh["refresh_token"], "rt");
+        assert!(fresh["expires_at"].as_f64().unwrap() > unix_secs());
+        server.await.unwrap();
+        let (base, server) = mock_once(r#"{"access_token":"msnew","expires_in":3600}"#).await;
+        let fresh = microsoft_refresh(
+            &client,
+            &format!("{base}/token"),
+            "cid",
+            "secret",
+            "rt",
+            "http://127.0.0.1:8765/api/connectors/microsoft/callback",
+        )
+        .await
+        .unwrap();
+        assert_eq!(fresh["access_token"], "msnew");
+        assert_eq!(fresh["refresh_token"], "rt");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oauth_token_errors_are_clear() {
+        let config = json!({"client_id": "cid"});
+        let ctx = OAuthCtx {
+            vault: None,
+            connector_id: "google-drive",
+            account_id: "acc",
+            config: &config,
+            secret: "sec",
+            tokens_text: "",
+        };
+        let err = ctx.google_token().await.unwrap_err();
+        assert!(err.contains("not connected"), "{err}");
+        let expired = json!({"expires_at": 0}).to_string();
+        let ctx = OAuthCtx {
+            tokens_text: &expired,
+            ..ctx
+        };
+        let err = ctx.google_token().await.unwrap_err();
+        assert!(err.contains("no refresh token"), "{err}");
+        let ctx = OAuthCtx {
+            vault: None,
+            connector_id: "onedrive",
+            account_id: "acc",
+            config: &config,
+            secret: "",
+            tokens_text: "",
+        };
+        let err = ctx.microsoft_token().await.unwrap_err();
+        assert!(err.contains("not connected"), "{err}");
+        let expired = json!({"expires_at": 0}).to_string();
+        let ctx = OAuthCtx {
+            tokens_text: &expired,
+            ..ctx
+        };
+        let err = ctx.microsoft_token().await.unwrap_err();
+        assert!(err.contains("session expired"), "{err}");
     }
 }

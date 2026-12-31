@@ -21,6 +21,7 @@ use sha2::Sha256;
 #[derive(Debug, Clone)]
 pub struct Vault {
     cache: HashMap<String, String>,
+    paths: LoopPaths,
 }
 
 impl Vault {
@@ -32,11 +33,19 @@ impl Vault {
         let data = std::fs::read(paths.root.join("secrets.enc")).ok()?;
         let token = String::from_utf8(data).ok()?;
         let cache = decode_entries(&key_bytes, token.trim())?;
-        Some(Self { cache })
+        Some(Self {
+            cache,
+            paths: paths.clone(),
+        })
     }
 
     pub fn get(&self, name: &str) -> Option<String> {
         self.cache.get(name).cloned()
+    }
+
+    /// Save or replace one secret in the vault this value was loaded from.
+    pub fn save(&self, name: &str, value: &str) -> Result<(), String> {
+        Self::set(&self.paths, name, value)
     }
 
     /// Save or replace one secret in the vault file (the same Fernet file
