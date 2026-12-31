@@ -328,7 +328,7 @@ pub(crate) async fn set_status(
     add_event(store, task_id, "status", &text, status, detail).await;
 }
 
-async fn update_steps(store: &Store, task_id: &str, steps: &[serde_json::Value]) {
+pub(crate) async fn update_steps(store: &Store, task_id: &str, steps: &[serde_json::Value]) {
     let value = serde_json::Value::Array(steps.to_vec());
     let sql = format!(
         "update operator_tasks set steps = {} where id = {}",
@@ -347,7 +347,7 @@ async fn update_steps(store: &Store, task_id: &str, steps: &[serde_json::Value])
     .await;
 }
 
-async fn step_update(
+pub(crate) async fn step_update(
     store: &Store,
     task_id: &str,
     steps: &mut [serde_json::Value],
@@ -383,7 +383,7 @@ async fn step_update(
     .await;
 }
 
-async fn checkpoint(store: &Store, task_id: &str, name: &str, index: usize) {
+pub(crate) async fn checkpoint(store: &Store, task_id: &str, name: &str, index: usize) {
     let payload = serde_json::json!({
         "name": name,
         "at": db_now(),
@@ -424,7 +424,7 @@ async fn task_state(store: &Store, task_id: &str) -> Option<(bool, bool)> {
 }
 
 /// Wait while the task is paused. Returns false when the task was stopped.
-async fn wait_if_paused(store: &Store, task_id: &str) -> bool {
+pub(crate) async fn wait_if_paused(store: &Store, task_id: &str) -> bool {
     loop {
         match task_state(store, task_id).await {
             Some((true, _)) | None => return false,
@@ -435,7 +435,11 @@ async fn wait_if_paused(store: &Store, task_id: &str) -> bool {
 }
 
 /// Run one prompt on a saved agent profile through `loop-agent`.
-async fn ask_agent(db_path: &Path, profile: &str, prompt: &str) -> Result<String, String> {
+pub(crate) async fn ask_agent(
+    db_path: &Path,
+    profile: &str,
+    prompt: &str,
+) -> Result<String, String> {
     let store = Store::open(db_path)
         .await
         .map_err(|e| format!("Could not open the database: {e}"))?;

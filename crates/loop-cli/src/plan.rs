@@ -3,14 +3,17 @@
 //! Ports `backend/operator/planner.py` (`build_plan`, `approve_steps`) and the
 //! `show`, `approve` and create parts of `OperatorService.plan_task` /
 //! `approve_plan`. It writes the same `operator_tasks`, `operator_task_events`
-//! and `operator_notifications` rows. Approving a plan marks the steps
-//! approved; it does not run them. Running an approved plan needs the operator
-//! engine, which is not ported.
+//! and `operator_notifications` rows. `/plan run <task-id> [--approve]` runs the
+//! plan steps with the ported runtimes: `computer_execute` uses the browser /
+//! desktop plan built from the objective, `operator_report` summarizes the
+//! outputs, and other steps go to the `assistant` agent profile. Python has no
+//! plan executor; `/plan approve` there stops at `PENDING`.
 
+use loop_core::LoopPaths;
 use regex::Regex;
 use std::sync::OnceLock;
 
-use crate::{db_now, json_setting, new_hex_id, read_db, safe_id, sql_text, write_db};
+use crate::{db_now, json_setting, new_hex_id, read_db, safe_id, sql_text, team, write_db};
 
 const APP_WORDS: [&str; 11] = [
     "vscode", "vs code", "chrome", "firefox", "edge", "terminal", "excel", "word", "notepad",
@@ -331,6 +334,307 @@ async fn task_row(store: &loop_storage::Store, reference: &str) -> Option<Vec<St
         .next()
 }
 
+fn action_line(result: &serde_json::Value) -> String {
+    let kind = result
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("action");
+    if result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        match result.get("path").and_then(|v| v.as_str()) {
+            Some(path) => format!("- {kind}: ok → {path}"),
+            None => format!("- {kind}: ok"),
+        }
+    } else {
+        let error = result
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("failed");
+        format!("- {kind}: {error}")
+    }
+}
+
+fn summarize_output(output: &serde_json::Value) -> String {
+    if let Some(text) = output.get("report").and_then(|v| v.as_str()) {
+        return text.chars().take(500).collect();
+    }
+    if let Some(actions) = output.get("actions").and_then(|v| v.as_array()) {
+        return actions
+            .iter()
+            .map(action_line)
+            .collect::<Vec<_>>()
+            .join("; ");
+    }
+    if let Some(text) = output.get("output").and_then(|v| v.as_str()) {
+        let text = text.trim();
+        return text.chars().take(500).collect();
+    }
+    String::new()
+}
+
+fn run_report(objective: &str, results: &[serde_json::Value]) -> String {
+    let mut lines = vec![format!("Plan report: {objective}")];
+    if results.is_empty() {
+        lines.push("No steps ran before the report.".to_string());
+    }
+    for item in results {
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let summary = summarize_output(&item["output"]);
+        if summary.is_empty() {
+            lines.push(format!("- {title}"));
+        } else {
+            lines.push(format!("- {title}: {summary}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Run the steps of a plan and update the task rows.
+///
+/// Without `approved`, a step that needs approval stops the run before it
+/// starts. With `approved`, every step is marked approved first. A failed step
+/// marks the task `FAILED` and keeps the steps that already ran.
+pub(crate) async fn execute_plan(
+    store: &loop_storage::Store,
+    reference: &str,
+    approved: bool,
+) -> Result<Vec<String>, String> {
+    let row = task_row(store, reference)
+        .await
+        .ok_or_else(|| "Plan not found.".to_string())?;
+    let id = row.first().cloned().unwrap_or_default();
+    let safe = safe_id(&id).ok_or_else(|| "Task id is not valid.".to_string())?;
+    let objective = row.get(2).cloned().unwrap_or_default();
+    let status = row.get(3).cloned().unwrap_or_default();
+    let short: String = id.chars().take(8).collect();
+    if status == "RUNNING" {
+        return Err("Plan is already running.".to_string());
+    }
+    if status == "COMPLETED" {
+        return Err("Plan is already complete.".to_string());
+    }
+    let mut steps: Vec<serde_json::Value> = row
+        .get(4)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let blocked = steps.iter().any(|s| {
+        !s.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false)
+            && s.get("requires_approval")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            && !s.get("approved").and_then(|v| v.as_bool()).unwrap_or(false)
+    });
+    if blocked && !approved {
+        return Err(format!(
+            "Plan `{short}` has steps that need approval. Run `/plan approve {id}` first, or add `--approve`."
+        ));
+    }
+    if approved && pending_approval(&steps) {
+        let next = approve_steps(&serde_json::json!({ "steps": steps }));
+        steps = next
+            .get("steps")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let update = format!(
+            "update operator_tasks set steps = {} where id = {}",
+            sql_text(&serde_json::Value::Array(steps.clone()).to_string()),
+            sql_text(safe)
+        );
+        store
+            .execute(&update)
+            .await
+            .map_err(|e| format!("plan failed: {e}"))?;
+        add_event(
+            store,
+            safe,
+            "approval",
+            "Plan approved",
+            &status,
+            serde_json::json!({}),
+        )
+        .await;
+    }
+    let action_approved = approved || !pending_approval(&steps);
+    team::set_status(
+        store,
+        safe,
+        "RUNNING",
+        "Plan run started",
+        serde_json::json!({}),
+    )
+    .await;
+    let mut lines = vec![format!("Plan `{short}` run — {objective}")];
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    let mut computer_results: Option<Vec<serde_json::Value>> = None;
+    for index in 0..steps.len() {
+        let title = steps[index]
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let skipped = steps[index]
+            .get("skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || matches!(
+                steps[index].get("status").and_then(|v| v.as_str()),
+                Some("done") | Some("completed")
+            );
+        if skipped {
+            lines.push(format!("{}. {title} · skipped", index + 1));
+            continue;
+        }
+        if !team::wait_if_paused(store, safe).await {
+            team::set_status(
+                store,
+                safe,
+                "CANCELLED",
+                "Plan stopped",
+                serde_json::json!({}),
+            )
+            .await;
+            return Err("Plan stopped.".to_string());
+        }
+        let tool = steps[index]
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .unwrap_or("agent")
+            .to_string();
+        let detail = steps[index]
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        team::step_update(
+            store,
+            safe,
+            &mut steps,
+            index,
+            "running",
+            &format!("Step {}: {title}", index + 1),
+        )
+        .await;
+        let outcome: Result<serde_json::Value, String> = match tool.as_str() {
+            "computer_execute" => {
+                if let Some(cached) = &computer_results {
+                    Ok(serde_json::json!({ "actions": cached, "reused": true }))
+                } else {
+                    let actions = crate::computer::plan_browser_actions(&objective);
+                    match crate::browser::run(store, &actions, action_approved).await {
+                        Ok(values) => {
+                            computer_results = Some(values.clone());
+                            Ok(serde_json::json!({ "actions": values }))
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+            "operator_report" => Ok(serde_json::json!({
+                "report": run_report(&objective, &results)
+            })),
+            _ => {
+                let prompt = format!(
+                    "Objective: {objective}\nStep: {title}\nDetail: {detail}\nDo this step and report the real result."
+                );
+                let db_path = LoopPaths::discover().database();
+                match team::ask_agent(&db_path, "assistant", &prompt).await {
+                    Ok(text) => Ok(serde_json::json!({ "agent": "assistant", "output": text })),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        match outcome {
+            Ok(output) => {
+                if let Some(obj) = steps.get_mut(index).and_then(|v| v.as_object_mut()) {
+                    obj.insert("result".into(), output.clone());
+                }
+                let summary = match tool.as_str() {
+                    "computer_execute" => output
+                        .get("actions")
+                        .and_then(|v| v.as_array())
+                        .map(|actions| {
+                            actions
+                                .iter()
+                                .map(action_line)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default(),
+                    "operator_report" => output
+                        .get("report")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    _ => String::new(),
+                };
+                results.push(serde_json::json!({
+                    "index": index + 1,
+                    "title": title,
+                    "tool": tool,
+                    "output": output,
+                }));
+                team::step_update(
+                    store,
+                    safe,
+                    &mut steps,
+                    index,
+                    "done",
+                    &format!("Step {} complete: {title}", index + 1),
+                )
+                .await;
+                team::checkpoint(store, safe, &title, index + 1).await;
+                lines.push(format!("{}. {title} · done", index + 1));
+                if !summary.is_empty() {
+                    lines.extend(summary.lines().map(str::to_string));
+                }
+            }
+            Err(error) => {
+                team::step_update(
+                    store,
+                    safe,
+                    &mut steps,
+                    index,
+                    "failed",
+                    &format!("Step {} failed: {title} — {error}", index + 1),
+                )
+                .await;
+                let detail = serde_json::json!({ "step": index + 1, "error": error });
+                team::set_status(store, safe, "FAILED", &error, detail).await;
+                return Err(format!("Plan failed at step {}: {error}", index + 1));
+            }
+        }
+    }
+    let result = serde_json::json!({ "objective": objective, "steps": results });
+    let update = format!(
+        "update operator_tasks set result = {}, current_step = {} where id = {}",
+        sql_text(&result.to_string()),
+        results.len(),
+        sql_text(safe)
+    );
+    let _ = store.execute(&update).await;
+    team::set_status(
+        store,
+        safe,
+        "COMPLETED",
+        "Plan completed",
+        serde_json::json!({ "result": result }),
+    )
+    .await;
+    let body: String = objective.chars().take(300).collect();
+    let notification = format!(
+        "insert into operator_notifications (id, kind, title, body, level, source, read, created_at) values ({}, 'task', 'Plan completed', {}, 'info', 'planner', 0, {})",
+        sql_text(&new_hex_id()),
+        sql_text(&body),
+        sql_text(&db_now())
+    );
+    let _ = store.execute(&notification).await;
+    lines.push(format!(
+        "Plan `{short}` completed ({} step(s)).",
+        results.len()
+    ));
+    Ok(lines)
+}
+
 fn print_plan(task_id: &str, plan: &serde_json::Value) {
     let objective = plan.get("objective").and_then(|v| v.as_str()).unwrap_or("");
     println!("Plan `{}` — {objective}", &task_id[..task_id.len().min(8)]);
@@ -397,15 +701,32 @@ fn print_plan(task_id: &str, plan: &serde_json::Value) {
     println!("Approve all: `/plan approve {task_id}` · show: `/plan show {task_id}`.");
 }
 
-/// Handle `/plan <objective> | /plan show <task-id> | /plan approve <task-id>`.
+/// Handle `/plan <objective> | /plan show <task-id> | /plan approve <task-id> | /plan run <task-id> [--approve]`.
 pub async fn plan_command(args: &str) {
     let raw = args.trim();
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     if raw.is_empty() {
-        println!("Usage: `/plan <objective>` · `/plan show <task-id>` · `/plan approve <task-id>`");
+        println!("Usage: `/plan <objective>` · `/plan show <task-id>` · `/plan approve <task-id>` · `/plan run <task-id> [--approve]`");
         return;
     }
     let sub = tokens[0].to_ascii_lowercase();
+    if sub == "run" && tokens.len() > 1 {
+        let reference = tokens[1];
+        let approved = tokens.contains(&"--approve");
+        let Some(store) = write_db().await else {
+            println!("Could not open the database for writing.");
+            return;
+        };
+        match execute_plan(&store, reference, approved).await {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Err(error) => println!("{error}"),
+        }
+        return;
+    }
     if matches!(sub.as_str(), "show" | "approve") && tokens.len() > 1 {
         let reference = tokens[1];
         if sub == "show" {
@@ -630,5 +951,109 @@ mod tests {
         let steps = next["steps"].as_array().expect("steps");
         assert!(steps.iter().all(|s| s["approved"] == true));
         assert!(!pending_approval(steps));
+    }
+
+    async fn insert_plan_test(
+        store: &loop_storage::Store,
+        id: &str,
+        objective: &str,
+        steps: serde_json::Value,
+    ) {
+        let now = db_now();
+        let sql = format!(
+            "insert into operator_tasks (id, name, objective, kind, status, agent, environment, steps, current_step, retries, paused, cancelled, checkpoint, result, error, created_at, started_at, finished_at) values ({}, 'Plan: test', {}, 'plan', 'WAITING_FOR_APPROVAL', '', 'workspace', {}, 0, 0, 0, 0, '{{}}', '{{}}', '', {}, null, null)",
+            sql_text(id),
+            sql_text(objective),
+            sql_text(&steps.to_string()),
+            sql_text(&now)
+        );
+        store.execute(&sql).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_blocks_unapproved_steps() {
+        let store = loop_storage::Store::open_for_tests().await.unwrap();
+        let id = "planrun0000000000000000000001";
+        insert_plan_test(
+            &store,
+            id,
+            "open the site",
+            serde_json::json!([{
+                "id": "step-1",
+                "title": "Open the site",
+                "tool": "computer_execute",
+                "detail": "",
+                "requires_approval": true,
+                "approved": false,
+                "skipped": false,
+                "status": "pending"
+            }]),
+        )
+        .await;
+        let error = execute_plan(&store, id, false).await.unwrap_err();
+        assert!(error.contains("need approval"), "{error}");
+        let rows = store
+            .query_text(&format!(
+                "select status from operator_tasks where id = {}",
+                sql_text(id)
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rows[0][0], "WAITING_FOR_APPROVAL");
+    }
+
+    #[tokio::test]
+    async fn approve_flag_runs_and_completes_a_plan() {
+        let store = loop_storage::Store::open_for_tests().await.unwrap();
+        let id = "planrun0000000000000000000002";
+        insert_plan_test(
+            &store,
+            id,
+            "produce the report",
+            serde_json::json!([{
+                "id": "step-1",
+                "title": "Produce the result report",
+                "tool": "operator_report",
+                "detail": "Summarize verified outputs.",
+                "requires_approval": true,
+                "approved": false,
+                "skipped": false,
+                "status": "pending"
+            }]),
+        )
+        .await;
+        let lines = execute_plan(&store, id, true).await.unwrap();
+        assert!(
+            lines.iter().any(|line| line.contains("completed")),
+            "{lines:?}"
+        );
+        let rows = store
+            .query_text(&format!(
+                "select status, current_step, steps, result from operator_tasks where id = {}",
+                sql_text(id)
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rows[0][0], "COMPLETED");
+        assert_eq!(rows[0][1], "1");
+        assert!(rows[0][2].contains("\"approved\":true"), "{}", rows[0][2]);
+        assert!(rows[0][3].contains("\"steps\""), "{}", rows[0][3]);
+        let events = store
+            .query_text(&format!(
+                "select kind, status, message from operator_task_events where task_id = {} order by seq",
+                sql_text(id)
+            ))
+            .await
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event[1] == "COMPLETED" && event[2] == "Plan completed"));
+        let notes = store
+            .query_text(
+                "select title from operator_notifications where body = 'produce the report'",
+            )
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1);
     }
 }

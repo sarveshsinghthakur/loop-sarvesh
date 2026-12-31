@@ -235,7 +235,7 @@ stop, add, save, list, show, script, instruction), `/macro` (list, show,
 create, delete, run), `/schedule` (list, parse, pause, resume, delete, run, tick) and
 `/computer` (status, permissions, on, off, stop, url, app, folder, screenshots,
 applications, profiles, windows, open, screenshot, local, inspect, plan) and
-`/plan` (new plan, show, approve). `/connectors` supports list, add, test, run,
+`/plan` (new plan, show, approve, run). `/connectors` supports list, add, test, run,
 remove and audit.
 
 Also ready: `/stt <audio-file>`, `/mic [seconds] [--send]`, `/call <number>
@@ -327,8 +327,6 @@ against live vendor APIs. The OAuth account tests call the token helper and
 the vendor API, so they were not checked live either.
 
 Parts that still say "not ported" in the Rust CLI:
-- Running an approved plan needs the operator engine; `/plan show` and
-  `/plan approve` are ported, but `/plan run` is not.
 - The browser runtime and desktop actions (`switch_window`, `focus_window`,
   `desktop_click`, `desktop_type`, `desktop_press`, `desktop_scroll`,
   `save_document`, `uia_invoke`, `uia_set_value`, `desktop_screenshot`) are
@@ -398,8 +396,20 @@ Parts that still say "not ported" in the Rust CLI:
 - `/plan <objective>` builds the plan with the same deterministic rules as
   `planner.py` and writes the `operator_tasks`, `operator_task_events` and
   `operator_notifications` rows. `/plan show` and `/plan approve` mark steps
-  approved and move the task to `PENDING`. Running the approved plan needs the
-  operator engine; not ported to Rust yet.
+  approved and move the task to `PENDING`. `/plan run <task-id> [--approve]` runs
+  the plan steps in the Rust CLI. This
+  is a Rust-only addition: Python `/plan approve` stops at `PENDING` and has no
+  plan executor. A step that needs approval stops the run before it starts
+  unless `--approve` is given, which marks every step approved first.
+  `computer_execute` steps run the browser/desktop plan built from the
+  objective through the browser runtime (the result is reused by later
+  `computer_execute` steps), `operator_report` steps summarize the outputs so
+  far, and other steps go to the `assistant` agent profile through `loop-agent`.
+  The run updates `current_step` and the step status, writes a checkpoint after
+  each step, marks the task `COMPLETED` or `FAILED` with the result, and writes
+  an `operator_notifications` row on success. The step state, approval gate and
+  report step were tested with a temporary database; a live browser step and a
+  live agent step were not tested.
 
 ### GUI screens
 
@@ -509,10 +519,11 @@ quarantine folder is refused.
 ## 7. Next actions
 
 1. Open the chat screen in a real terminal, and fix what that run shows.
-2. Port screens in this order: chat, history, models, settings, connectors,
-   then the remaining 17.
-3. Port the remaining gap: `/plan run`.
-4. Add Loop-Dive as a small always-on-top window.
+2. Wire the GUI data screens that still say "not ported" to the CLI backends
+   that now exist (operator, scheduler, workflows, coding, voice, images,
+   computer, connectors).
+3. Run `/plan run` on a real plan with a browser step and an agent step, and
+   fix what that run shows.
 
 The Python backend stays the running product until the Rust CLI and GUI pass
 parity tests. Decommissioning is the last step, not the first.
