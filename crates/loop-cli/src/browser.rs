@@ -19,7 +19,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Browser action types that use the browser page.
-const BROWSER_ACTIONS: [&str; 9] = [
+const BROWSER_ACTIONS: [&str; 10] = [
     "navigate",
     "search",
     "click",
@@ -29,6 +29,7 @@ const BROWSER_ACTIONS: [&str; 9] = [
     "wait",
     "screenshot",
     "verify",
+    "fill_form",
 ];
 
 /// One fabricated error message shared with the Python adapter.
@@ -181,6 +182,184 @@ fn is_browser_name(name: &str) -> bool {
         name.trim().to_ascii_lowercase().as_str(),
         "google chrome" | "chrome" | "microsoft edge" | "edge" | "firefox" | "browser"
     )
+}
+
+// ------------------------------------------------------------------ user profile
+
+/// User profile fields used by `fill_form`, same order and aliases as
+/// `backend/computer/profile.py`.
+const PROFILE_FIELDS: [(&str, &str, &[&str]); 17] = [
+    (
+        "full_name",
+        "Full name",
+        &["name", "full name", "your name", "applicant name"],
+    ),
+    ("first_name", "First name", &["first name", "given name"]),
+    (
+        "last_name",
+        "Last name",
+        &["last name", "surname", "family name"],
+    ),
+    (
+        "email",
+        "Email",
+        &["email", "e-mail", "email address", "mail"],
+    ),
+    (
+        "phone",
+        "Phone",
+        &[
+            "phone",
+            "mobile",
+            "telephone",
+            "phone number",
+            "contact number",
+        ],
+    ),
+    (
+        "address",
+        "Address",
+        &["address", "street address", "mailing address"],
+    ),
+    ("city", "City", &["city", "town"]),
+    ("country", "Country", &["country", "nation"]),
+    (
+        "postal_code",
+        "Postal code",
+        &["postal code", "zip", "zip code", "pin code"],
+    ),
+    (
+        "company",
+        "Company",
+        &["company", "organisation", "organization", "employer"],
+    ),
+    (
+        "job_title",
+        "Job title",
+        &["job title", "role", "position", "designation"],
+    ),
+    (
+        "education",
+        "Education",
+        &[
+            "education",
+            "degree",
+            "qualification",
+            "university",
+            "college",
+        ],
+    ),
+    (
+        "portfolio",
+        "Portfolio URL",
+        &[
+            "portfolio",
+            "website",
+            "portfolio website",
+            "personal website",
+        ],
+    ),
+    (
+        "linkedin",
+        "LinkedIn URL",
+        &["linkedin", "linkedin profile"],
+    ),
+    ("github", "GitHub URL", &["github", "github profile"]),
+    (
+        "projects",
+        "Projects",
+        &["projects", "project information", "project details"],
+    ),
+    (
+        "bio",
+        "Professional summary",
+        &[
+            "bio",
+            "summary",
+            "about you",
+            "professional summary",
+            "about",
+        ],
+    ),
+];
+
+fn profile_tokens(text: &str) -> std::collections::HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() > 1)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Map a form label to a saved profile field with a value, same scoring as
+/// `profile.match_field`.
+pub fn match_profile_field(
+    label: &str,
+    profile: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if label.is_empty() {
+        return None;
+    }
+    let lowered = label.to_lowercase();
+    let text = lowered.trim().trim_end_matches(['*', ':']).trim();
+    let want = profile_tokens(text);
+    let mut best_key: Option<String> = None;
+    let mut best_score = 0usize;
+    for (key, field_label, extra) in PROFILE_FIELDS {
+        let has_value = profile.get(key).map(|v| !v.is_empty()).unwrap_or(false);
+        if !has_value {
+            continue;
+        }
+        let mut aliases = vec![key.replace('_', " "), field_label.to_lowercase()];
+        aliases.extend(extra.iter().map(|s| (*s).to_string()));
+        let mut score = 0usize;
+        for alias in aliases {
+            let alias_low = alias.to_lowercase();
+            if text == alias_low {
+                score = score.max(100);
+            } else if alias_low.contains(text) || text.contains(&alias_low) {
+                score = score.max(60);
+            }
+            let overlap = want.intersection(&profile_tokens(&alias_low)).count();
+            score = score.max(overlap * 10);
+        }
+        if score > best_score {
+            best_key = Some(key.to_string());
+            best_score = score;
+        }
+    }
+    if best_score >= 20 {
+        best_key
+    } else {
+        None
+    }
+}
+
+async fn load_user_profile(
+    store: &Store,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let raw = store
+        .get_setting("user_profile")
+        .await
+        .map_err(|e| format!("Could not read the saved user profile: {e}"))?;
+    let value = raw
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({}));
+    let obj = value.as_object();
+    let mut profile = std::collections::HashMap::new();
+    for (key, _, _) in PROFILE_FIELDS {
+        let text = obj
+            .and_then(|o| o.get(key))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        profile.insert(key.to_string(), text);
+    }
+    Ok(profile)
 }
 
 // ------------------------------------------------------------------ CDP client
@@ -691,7 +870,113 @@ async fn capture_screenshot(cdp: &mut Cdp) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
-async fn run_one(cdp: &mut Cdp, action: &Value) -> Result<Value, String> {
+const FILL_FIELDS_JS: &str = r#"(() => {
+  const out = [];
+  let i = 0;
+  const labels = (el) => {
+    const parts = [];
+    if (el.labels) for (const l of el.labels) parts.push(l.innerText || l.textContent || '');
+    if (el.getAttribute('aria-label')) parts.push(el.getAttribute('aria-label'));
+    if (el.getAttribute('placeholder')) parts.push(el.getAttribute('placeholder'));
+    if (el.getAttribute('name')) parts.push(el.getAttribute('name'));
+    if (el.id) {
+      const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (l) parts.push(l.innerText || l.textContent || '');
+    }
+    const parent = el.closest('label, .form-group, .field, div');
+    if (parent && !parts.length) parts.push((parent.innerText || '').slice(0, 80));
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
+  };
+  document.querySelectorAll('input, textarea, select').forEach((el) => {
+    const type = (el.getAttribute('type') || 'text').toLowerCase();
+    const style = window.getComputedStyle(el);
+    if (el.disabled || el.readOnly || type === 'hidden' || type === 'submit' || type === 'button' ||
+        type === 'checkbox' || type === 'radio' || type === 'file' || style.display === 'none' ||
+        style.visibility === 'hidden' || el.offsetParent === null) return;
+    el.setAttribute('data-loop-field', String(i));
+    out.push({ index: i, tag: el.tagName.toLowerCase(), type, label: labels(el),
+               name: el.getAttribute('name') || '', id: el.id || '' });
+    i++;
+  });
+  return out;
+})()"#;
+
+fn short_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+async fn fill_form(cdp: &mut Cdp, store: &Store) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let profile = load_user_profile(store).await?;
+    let fields_value = cdp
+        .evaluate(FILL_FIELDS_JS)
+        .await
+        .map_err(|e| format!("Could not read form fields: {e}"))?;
+    let fields = fields_value.as_array().cloned().unwrap_or_default();
+    let mut filled: Vec<Value> = Vec::new();
+    let mut missing: Vec<Value> = Vec::new();
+    for field in &fields {
+        let pick = |key: &str| -> String {
+            field
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_string()
+        };
+        let label = [pick("label"), pick("name"), pick("id")]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        let label_short = short_chars(&label, 100);
+        let Some(key) = match_profile_field(&label, &profile) else {
+            missing.push(json!({ "label": label_short }));
+            continue;
+        };
+        let value = profile.get(&key).cloned().unwrap_or_default();
+        let index = field.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let selector = format!("[data-loop-field=\"{index}\"]");
+        let tag = field.get("tag").and_then(Value::as_str).unwrap_or("");
+        let result = if tag == "select" {
+            let script = format!(
+                "(() => {{ const el = document.querySelector({}); if (!el) return 'not_found'; const want = {}; const low = want.toLowerCase(); const opts = [...el.options]; const opt = opts.find(o => (o.textContent || '').trim() === want) || opts.find(o => (o.textContent || '').trim().toLowerCase() === low) || opts.find(o => o.value === want); if (!opt) return 'no_option'; el.value = opt.value; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); return 'ok'; }})()",
+                js_string(&selector),
+                js_string(&value)
+            );
+            match cdp.evaluate(&script).await {
+                Ok(Value::String(state)) if state == "ok" => Ok(()),
+                Ok(Value::String(state)) => Err(state),
+                Ok(_) => Err("unexpected result".to_string()),
+                Err(e) => Err(e),
+            }
+        } else {
+            type_into(cdp, &selector, &value).await.map(|_| ())
+        };
+        match result {
+            Ok(()) => {
+                let preview = if key == "phone" || key == "postal_code" {
+                    let mut text = short_chars(&value, 3);
+                    text.push('…');
+                    text
+                } else {
+                    short_chars(&value, 80)
+                };
+                filled.push(json!({
+                    "field": label_short,
+                    "profile_key": key,
+                    "value_preview": preview,
+                }));
+            }
+            Err(error) => missing.push(json!({
+                "label": label_short,
+                "error": short_chars(&error, 120),
+            })),
+        }
+    }
+    Ok((filled, missing))
+}
+
+async fn run_one(store: &Store, cdp: &mut Cdp, action: &Value) -> Result<Value, String> {
     let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
     let target = action.get("target").and_then(Value::as_str).unwrap_or("");
     let value = action.get("value").and_then(Value::as_str).unwrap_or("");
@@ -828,6 +1113,20 @@ async fn run_one(cdp: &mut Cdp, action: &Value) -> Result<Value, String> {
                 "verification": "file written",
             }))
         }
+        "fill_form" => {
+            let (filled, missing) = fill_form(cdp, store).await?;
+            let count = filled.len();
+            Ok(json!({
+                "action": "fill_form",
+                "ok": true,
+                "filled": filled,
+                "missing": missing,
+                "verification": format!(
+                    "{count} field(s) filled from the saved profile; not submitted"
+                ),
+                "review_required": true,
+            }))
+        }
         "verify" => {
             let url = current_url(cdp).await.unwrap_or_default();
             let title = page_title(cdp).await.unwrap_or_default();
@@ -876,7 +1175,8 @@ pub async fn run(store: &Store, actions: &[Value], approved: bool) -> Result<Vec
     }
     for action in &normalized {
         let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
-        let supported = kind == "open_app" || BROWSER_ACTIONS.contains(&kind);
+        let supported =
+            kind == "open_app" || kind == "desktop_screenshot" || BROWSER_ACTIONS.contains(&kind);
         if !supported {
             return Err(format!("Unsupported computer action: {kind}"));
         }
@@ -910,7 +1210,7 @@ pub async fn run(store: &Store, actions: &[Value], approved: bool) -> Result<Vec
             let target = a.get("target").and_then(Value::as_str).unwrap_or("");
             is_browser_name(target)
         } else {
-            true
+            kind != "desktop_screenshot"
         }
     });
     let mut session = if needs_browser {
@@ -921,6 +1221,38 @@ pub async fn run(store: &Store, actions: &[Value], approved: bool) -> Result<Vec
     let mut results = Vec::with_capacity(normalized.len());
     for action in &normalized {
         let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "desktop_screenshot" {
+            let dir = LoopPaths::discover().root.join("reports");
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                results.push(json!({
+                    "action": "desktop_screenshot",
+                    "ok": false,
+                    "error": format!("Could not create the reports folder: {error}"),
+                }));
+                break;
+            }
+            let path = dir.join(format!(
+                "desktop_{}.png",
+                chrono::Utc::now().timestamp_millis()
+            ));
+            match crate::computer::take_screenshot(&path) {
+                Ok(_) => results.push(json!({
+                    "action": "desktop_screenshot",
+                    "ok": true,
+                    "path": path.to_string_lossy().to_string(),
+                    "verification": "file written",
+                })),
+                Err(error) => {
+                    results.push(json!({
+                        "action": "desktop_screenshot",
+                        "ok": false,
+                        "error": error,
+                    }));
+                    break;
+                }
+            }
+            continue;
+        }
         if kind == "open_app" {
             let target = action.get("target").and_then(Value::as_str).unwrap_or("");
             if is_browser_name(target) {
@@ -960,11 +1292,11 @@ pub async fn run(store: &Store, actions: &[Value], approved: bool) -> Result<Vec
             }));
             break;
         };
-        match run_one(&mut browser.cdp, action).await {
+        match run_one(store, &mut browser.cdp, action).await {
             Ok(result) => {
                 let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 results.push(result);
-                if !ok {
+                if !ok || kind == "fill_form" {
                     break;
                 }
             }
@@ -1063,6 +1395,30 @@ mod tests {
     }
 
     #[test]
+    fn matches_profile_fields_like_python() {
+        let mut profile = std::collections::HashMap::new();
+        profile.insert("full_name".to_string(), "Ada Lovelace".to_string());
+        profile.insert("email".to_string(), "ada@example.com".to_string());
+        profile.insert("phone".to_string(), "123456".to_string());
+        assert_eq!(
+            match_profile_field("Full name", &profile).as_deref(),
+            Some("full_name")
+        );
+        assert_eq!(
+            match_profile_field("Email address *", &profile).as_deref(),
+            Some("email")
+        );
+        assert_eq!(
+            match_profile_field("Phone number", &profile).as_deref(),
+            Some("phone")
+        );
+        assert_eq!(match_profile_field("Favorite color", &profile), None);
+        assert_eq!(match_profile_field("", &profile), None);
+        profile.insert("full_name".to_string(), String::new());
+        assert_eq!(match_profile_field("Name", &profile), None);
+    }
+
+    #[test]
     fn maps_keys_and_browser_names() {
         assert_eq!(key_info("Enter").2, 13);
         assert_eq!(key_info("a").1, "KeyA");
@@ -1083,7 +1439,7 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let body = r#"<!doctype html><html><head><title>Loop browser test</title></head><body style="height:2000px"><input id="name"><button id="go" onclick="document.getElementById('out').textContent=document.getElementById('name').value">Go</button><div id="out"></div><a id="next" href="/next">Next</a></body></html>"#;
+                let body = r#"<!doctype html><html><head><title>Loop browser test</title></head><body style="height:2000px"><input id="name"><input id="email" placeholder="Email address"><input id="color" placeholder="Favorite color"><button id="go" onclick="document.getElementById('out').textContent=document.getElementById('name').value">Go</button><div id="out"></div><a id="next" href="/next">Next</a></body></html>"#;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1138,6 +1494,37 @@ mod tests {
         );
         let shot = results[7]["path"].as_str().unwrap();
         assert!(std::path::Path::new(shot).exists());
+
+        // Fill visible form fields from the saved user profile.
+        store
+            .set_setting(
+                "user_profile",
+                &json!({
+                    "full_name": "Ada Lovelace",
+                    "email": "ada@example.com",
+                    "phone": "1234567890"
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let fill_actions = vec![
+            json!({"type": "navigate", "target": format!("http://{addr}/")}),
+            json!({"type": "fill_form"}),
+        ];
+        let fill_results = run(&store, &fill_actions, false).await.unwrap();
+        assert_eq!(fill_results.len(), 2, "{fill_results:?}");
+        let fill = &fill_results[1];
+        assert_eq!(fill["ok"], true, "{fill:?}");
+        assert_eq!(fill["review_required"], true);
+        let filled = fill["filled"].as_array().unwrap();
+        assert_eq!(filled.len(), 2, "{fill:?}");
+        assert_eq!(filled[0]["profile_key"], "full_name");
+        assert_eq!(filled[0]["value_preview"], "Ada Lovelace");
+        assert_eq!(filled[1]["profile_key"], "email");
+        let missing = fill["missing"].as_array().unwrap();
+        assert_eq!(missing.len(), 1, "{fill:?}");
+        assert_eq!(missing[0]["label"], "Favorite color");
         server.abort();
         let _ = std::fs::remove_dir_all(&data_dir);
     }

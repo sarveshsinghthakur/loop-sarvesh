@@ -542,7 +542,7 @@ fn resolve_app(raw: &str) -> Result<String, String> {
     ))
 }
 
-fn take_screenshot(destination: &Path) -> Result<String, String> {
+pub(crate) fn take_screenshot(destination: &Path) -> Result<String, String> {
     let backend = screenshot_backend();
     if backend == "powershell" {
         let ps = powershell().ok_or_else(|| "PowerShell is not available.".to_string())?;

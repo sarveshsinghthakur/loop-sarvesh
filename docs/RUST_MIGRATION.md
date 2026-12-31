@@ -329,9 +329,10 @@ the vendor API, so they were not checked live either.
 Parts that still say "not ported" in the Rust CLI:
 - Running an approved plan needs the operator engine; `/plan show` and
   `/plan approve` are ported, but `/plan run` is not.
-- The browser runtime supports browser actions (see below). Desktop actions
-  (`desktop_click`, `desktop_type`, `desktop_press`, `desktop_scroll`,
-  `save_document`, window focus and `fill_form`) return "Unsupported computer
+- The browser runtime supports browser actions and `desktop_screenshot` (see
+  below). Desktop input actions (`desktop_click`, `desktop_type`,
+  `desktop_press`, `desktop_scroll`, `save_document`, `switch_window`,
+  `focus_window`, `uia_invoke`, `uia_set_value`) return "Unsupported computer
   action".
 - `/schedule` parses requests with the same rules as `nl.py` and computes the
   next run time in the named timezone. `/schedule run` and `/schedule tick`
@@ -356,13 +357,18 @@ Parts that still say "not ported" in the Rust CLI:
   an installed Chrome or Edge in a temporary profile over the DevTools
   protocol (`tokio-tungstenite`). Actions: navigate, search, click, type,
   press, scroll, wait, screenshot (saved to the data folder's `reports` folder),
-  verify, and browser `open_app`. It needs computer-use enabled; sensitive
-  actions need approval; navigation allows only public http(s) targets. Set
+  verify, `fill_form`, browser `open_app`, and `desktop_screenshot` (saved to
+  `reports`). `fill_form` fills visible form fields from the saved
+  `user_profile` setting with the same field matching as
+  `backend/computer/profile.py`; it stops the run for manual review and never
+  submits the form. It needs computer-use enabled; sensitive actions need
+  approval; navigation allows only public http(s) targets. Set
   `LOOP_COMPUTER_HEADLESS=1` to hide the window and `LOOP_BROWSER_CHROME` to
   pick a browser executable. Macro `browser` steps interpolate variables in
   their actions. This was tested with a local page and headless Chrome
-  (navigate, type, click navigation, wait, scroll, screenshot, verify); live
-  websites and the visible-window mode were not checked.
+  (navigate, type, click navigation, wait, scroll, screenshot, verify,
+  `fill_form`); live websites, `desktop_screenshot`, the visible-window mode
+  and a real browser `select` field were not checked.
 - `/computer` reads and writes the shared `computer_permissions` setting,
   the saved profiles in `operator_profiles` and the shared `operator_context`
   setting. It lists visible windows, opens an approved URL or allowlisted app,
@@ -494,8 +500,7 @@ quarantine folder is refused.
 1. Open the chat screen in a real terminal, and fix what that run shows.
 2. Port screens in this order: chat, history, models, settings, connectors,
    then the remaining 17.
-3. Port the remaining gaps: `/plan run`, desktop computer actions and
-   `fill_form`.
+3. Port the remaining gaps: `/plan run` and desktop input/window actions.
 4. Add Loop-Dive as a small always-on-top window.
 
 The Python backend stays the running product until the Rust CLI and GUI pass
